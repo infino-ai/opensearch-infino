@@ -354,6 +354,15 @@ public class InfinoAggregationProcessor {
      * hundred of them it passed {@link InfinoNative#MAX_CONNECTIVES}.
      */
     private static final int MAX_REPEATED_CONNECTIVES = 64;
+    /**
+     * The most times the default of {@code search.max_buckets} a level reads where terms past the size are kept, to bound the memory
+     * it takes: as many as stock's shards keep for each term of a size of 1. The reduce counts the buckets as stock does; a level of
+     * more groups than this is refused, though stock may serve it.
+     */
+    private static final int MAX_SURPLUS = 11;
+
+    /** From this many groups of a level on, their memory is charged to the request breaker; stock looks at its breakers once for as many buckets. */
+    private static final int CHARGED_GROUPS = 1_024;
     /** The rows of the groups shards dropped under one parent ({@link #droppedRows}). */
     private static final String DROPPED_ROWS = "dropped_rows";
     private static final String DROPPED_GROUPS = "dropped_groups";
@@ -8984,35 +8993,24 @@ public class InfinoAggregationProcessor {
             }
             if (rows == null) {
                 if (dropsUnderMinimum && !minimumLast) {
-                    rows = levelRows(level, minimumRanked(level, i, inner.get(), parents), kept);
+                    rows = levelRows(level, minimumRanked(level, i, inner.get(), parents), mostBuckets(chain, kept, i), kept, i);
                 } else if (level.terms) {
                     String partition = i == 0 ? "" : "PARTITION BY " + parents + " ";
                     // keyed_total: the rows with a value under this parent, so what the
                     // window drops is counted exactly, without the field-less rows.
                     String sql = "SELECT * FROM (SELECT t.*, ROW_NUMBER() OVER (" + partition + "ORDER BY " + level.order("k" + i) + ") AS rn, SUM(doc_count) OVER ("
                         + partition.trim() + ") AS keyed_total FROM (" + inner.get() + ") t) WHERE rn <= " + level.size + " ORDER BY " + (i == 0 ? "rn" : parents + ", rn");
-                    rows = levelRows(level, sql, kept);
+                    rows = levelRows(level, sql, mostBuckets(chain, kept, i), kept, i);
                 } else {
-                    try {
-                        rows = boundedByMaxBuckets(inner.get(), aliases, InfinoSearch.maxBuckets());
-                    } catch (MultiBucketConsumerService.TooManyBucketsException e) {
-                        // Groups under buckets that were not kept do not count: read again without them, where a statement can name the buckets.
-                        String exact = kept == null ? "" : " AND " + tupleRestriction(chain, kept, i, true, null, null);
-                        boolean named = connectives(where + exact + cut) < InfinoNative.MAX_CONNECTIVES;
-                        if (start > 0 && !named) {
-                            throw new Unsupported("aggregation [" + level.name() + "] is under too many buckets to count its own among them");
-                        }
-                        if (!named || exact.equals(restriction.get())) {
-                            throw e;
-                        }
-                        rows = boundedByMaxBuckets(levelInner(chain, i, from, where, exact + cut, !level.metrics.isEmpty()), aliases, InfinoSearch.maxBuckets());
+                    long most = mostBuckets(chain, kept, i);
+                    rows = groupsUnder(kept, i, most, limit -> keyedGroups(inner.get(), aliases, limit));
+                    if (rows.size() > most) {
+                        refusePast(most, inner.get(), aliases);
                     }
                 }
             }
             if (start > 0 || i > 0 && chain.subList(0, i).stream().anyMatch(parent -> !parent.terms)) {
-                Set<List<String>> parentKeys = new HashSet<>();
-                kept.forEach(bucket -> parentKeys.add(tupleKey(bucket)));
-                rows = rows.stream().filter(row -> parentKeys.contains(parentKey(row, at))).toList();
+                rows = rowsUnder(kept, rows, i);
             }
             if (!dropped.isEmpty()) {
                 rows = withDroppedRows(rows, i, dropped);
@@ -9024,6 +9022,9 @@ public class InfinoAggregationProcessor {
             countsByLevel.add(new ParentCounts(dropped, errors));
             if (zeroCounts) {
                 rows = withZeroCountTerms(level, rows, total == 0 ? null : inner.get());
+            }
+            if (rows.size() >= CHARGED_GROUPS) {
+                memory.chargeOrBreak(InfinoRowMemory.bytesOf(rows.size(), rows.get(0).size()));
             }
             rowsByLevel.add(rows);
             kept = keyTuples(rows, i);
@@ -9041,10 +9042,8 @@ public class InfinoAggregationProcessor {
             if (rows.isEmpty()) {
                 break;
             }
-            if (i + 1 < chain.size() && kept.size() > InfinoSearch.maxBuckets()) {
-                throw new Unsupported(
-                    "aggregation [" + chain.get(i + 1).name() + "] would nest under " + kept.size() + " buckets; at most " + InfinoSearch.maxBuckets() + " are served"
-                );
+            if (i + 1 < chain.size() && kept.size() > mostBuckets(chain, kept, i + 1)) {
+                refuseBuckets(InfinoSearch.maxBuckets(), kept.size());
             }
         }
         while (rowsByLevel.size() < chain.size()) {
@@ -9132,6 +9131,34 @@ public class InfinoAggregationProcessor {
             }
             throw e;
         }
+    }
+
+    /**
+     * The most buckets to read under the buckets {@code kept} of the first {@code count} levels of {@code chain}: the limit,
+     * or {@link #mostWithSurplus} where a terms level kept more under a parent than the request asks for. The reduce counts those
+     * only until it drops them, one parent at a time; the first level has no parent, and all of its buckets count.
+     */
+    private static long mostBuckets(List<Grouped> chain, List<List<Object>> kept, int count) {
+        for (int j = 1; j < count; j++) {
+            int at = j;
+            if (chain.get(j).builder instanceof TermsAggregationBuilder t
+                && kept.stream().map(bucket -> bucket.subList(0, at + 1)).distinct()
+                    .collect(Collectors.groupingBy(bucket -> bucket.subList(0, at), Collectors.counting())).values().stream().anyMatch(n -> n > t.size())) {
+                return mostWithSurplus();
+            }
+        }
+        return InfinoSearch.maxBuckets();
+    }
+
+    private static long mostWithSurplus() {
+        return Math.max(InfinoSearch.maxBuckets(), (long) MAX_SURPLUS * MultiBucketConsumerService.DEFAULT_MAX_BUCKETS);
+    }
+
+    /** Refuses {@code buckets} buckets with stock's error for more than {@code limit}. */
+    private static void refuseBuckets(int limit, long buckets) {
+        new MultiBucketConsumerService.MultiBucketConsumer(limit, new NoopCircuitBreaker(CircuitBreaker.REQUEST)).accept(
+            (int) Math.min(Integer.MAX_VALUE, buckets)
+        );
     }
 
     /** Whether {@code e} refuses a statement over many buckets, each of which may still be read on its own. */
@@ -9234,18 +9261,40 @@ public class InfinoAggregationProcessor {
 
     /**
      * The rows of the statement {@code sql} of terms level {@code level} under the buckets {@code kept}. A few parents bound them;
-     * under more than {@link #MAX_PARENT_TUPLES} the level is refused past the most buckets a request may build.
+     * under more than {@link #MAX_PARENT_TUPLES} the level is refused past {@code most} ({@link #mostBuckets}), or past {@link #mostWithSurplus} where it keeps a surplus itself.
      */
-    private static List<Map<String, Object>> levelRows(Grouped level, String sql, List<List<Object>> kept) {
+    private List<Map<String, Object>> levelRows(Grouped level, String sql, long most, List<List<Object>> kept, int i) {
         if (kept == null || kept.size() <= MAX_PARENT_TUPLES) {
             return sqlRows(sql);
         }
-        int most = InfinoSearch.maxBuckets();
-        List<Map<String, Object>> rows = sqlRows(sql + " LIMIT " + (most + 1L));
-        if (rows.size() > most) {
-            throw new Unsupported("aggregation [" + level.name() + "] would read more than " + most + " groups under " + kept.size() + " buckets");
+        int limit = InfinoSearch.maxBuckets();
+        long read = level.size > ((TermsAggregationBuilder) level.builder).size() ? mostWithSurplus() : most;
+        List<Map<String, Object>> rows = groupsUnder(kept, i, read, groups -> sqlRows(sql + " LIMIT " + (groups + 1)));
+        if (rows.size() > read) {
+            refuseBuckets(limit, rows.size());
         }
         return rows;
+    }
+
+    /**
+     * The groups of level {@code i} that {@code read} gives for a limit, one more than {@code most} where there are too many. When
+     * some of those are under buckets not in {@code kept}, up to {@link #mostWithSurplus} are read, and the others left out.
+     */
+    private List<Map<String, Object>> groupsUnder(List<List<Object>> kept, int i, long most, LongFunction<List<Map<String, Object>>> read) {
+        List<Map<String, Object>> rows = read.apply(most);
+        long more = mostWithSurplus();
+        if (rows.size() <= most || more <= most || kept == null || rowsUnder(kept, rows, i).size() > most) {
+            return rows;
+        }
+        List<Map<String, Object>> all = read.apply(more);
+        if (all.size() > more) {
+            return all;
+        }
+        long bytes = InfinoRowMemory.bytesOf(all.size(), all.get(0).size());
+        memory.chargeOrBreak(bytes);
+        List<Map<String, Object>> under = rowsUnder(kept, all, i);
+        memory.charge(-bytes);
+        return under;
     }
 
     /** {@code root} and the grouped levels under it, each the only child of the one before. */
@@ -9581,6 +9630,13 @@ public class InfinoAggregationProcessor {
         return out;
     }
 
+    /** Those of {@code rows}, of level {@code i}, that are under one of the buckets {@code kept}. */
+    private static List<Map<String, Object>> rowsUnder(List<List<Object>> kept, List<Map<String, Object>> rows, int i) {
+        Set<List<String>> parents = new HashSet<>();
+        kept.forEach(bucket -> parents.add(tupleKey(bucket)));
+        return rows.stream().filter(row -> parents.contains(parentKey(row, i))).toList();
+    }
+
     /** The keys of the parent of {@code row}, a row of level {@code i}, as {@link #tupleKey} writes them. */
     private static List<String> parentKey(Map<String, Object> row, int i) {
         List<Object> parent = new ArrayList<>(i);
@@ -9721,8 +9777,8 @@ public class InfinoAggregationProcessor {
     /**
      * The groups of a histogram or date_histogram level ({@code inner}, keyed
      * by {@code aliases}), in key order, read only up to one past
-     * {@code maxBuckets} ({@code search.max_buckets}), so no more groups than
-     * the limit reach the heap. A group missing the level's own key, the last
+     * {@code most} ({@link #mostBuckets}), so no more groups than that reach
+     * the heap. A group missing the level's own key, the last
      * (rows without the field), is no bucket, so it is left out; one missing a
      * parent's is, under a composite's bucket for the missing. Past the limit the level fails with stock's own error, raised by
      * stock's bucket counter, as stock's reduce raises it: for every bucket
@@ -9743,26 +9799,34 @@ public class InfinoAggregationProcessor {
      * ({@link #presence}), so its metrics never run on a row stock puts in
      * no bucket.
      */
-    static List<Map<String, Object>> boundedByMaxBuckets(String inner, List<String> aliases, int maxBuckets) {
+    static List<Map<String, Object>> boundedByMaxBuckets(String inner, List<String> aliases, long most) {
+        List<Map<String, Object>> keyed = keyedGroups(inner, aliases, most);
+        if (keyed.size() > most) {
+            refusePast(most, inner, aliases);
+        }
+        return keyed;
+    }
+
+    /** {@link #boundedByMaxBuckets}, giving one group more than {@code most} where there are more. */
+    private static List<Map<String, Object>> keyedGroups(String inner, List<String> aliases, long most) {
         String key = aliases.get(aliases.size() - 1);
         // The key's own NULLS LAST is not enough under a parent: (0, NULL)
         // sorts before (1, 0). The flag puts every group missing its key last.
         String order = " ORDER BY (" + key + " IS NULL), " + String.join(", ", aliases);
-        List<Map<String, Object>> rows = sqlRows("SELECT * FROM (" + inner + ") t" + order + " LIMIT " + ((long) maxBuckets + 1));
+        List<Map<String, Object>> rows = sqlRows("SELECT * FROM (" + inner + ") t" + order + " LIMIT " + (most + 1));
         List<Map<String, Object>> keyed = new ArrayList<>(rows.size());
         for (Map<String, Object> row : rows) {
             if (row.get(key) != null) {
                 keyed.add(row);
             }
         }
-        if (keyed.size() > maxBuckets) {
-            String buckets = "FROM (" + inner + ") t WHERE " + key + " IS NOT NULL";
-            long groups = asLong(sqlRows("SELECT COUNT(*) AS n " + buckets).get(0).get("n"));
-            new MultiBucketConsumerService.MultiBucketConsumer(maxBuckets, new NoopCircuitBreaker(CircuitBreaker.REQUEST)).accept(
-                (int) Math.min(Integer.MAX_VALUE, Math.max(groups, keyed.size()))
-            );
-        }
         return keyed;
+    }
+
+    /** Refuses the groups of {@code inner}, which are more than {@code most}, with how many there are. */
+    private static void refusePast(long most, String inner, List<String> aliases) {
+        long groups = asLong(sqlRows("SELECT COUNT(*) AS n FROM (" + inner + ") t WHERE " + aliases.get(aliases.size() - 1) + " IS NOT NULL").get(0).get("n"));
+        refuseBuckets((int) Math.min(most, InfinoSearch.maxBuckets()), Math.max(groups, most + 1));
     }
 
     /**
@@ -11047,8 +11111,8 @@ public class InfinoAggregationProcessor {
      * A condition that every row in the buckets {@code kept} of the first {@code count} levels of
      * {@code chain} meets, and maybe rows of other buckets, for the caller to leave out. A histogram's
      * buckets are not named, only spanned ({@link Grouped#rowsAround}): it keeps most or all of them, and
-     * hundreds of ranges are slow to check and pass the engine's limit of connectives. Under a histogram each bucket may keep other terms, so
-     * there {@link #tupleRestriction} names the buckets when they are few.
+     * hundreds of ranges are slow to check and pass the engine's limit of connectives. Under a histogram each bucket may keep other terms, and
+     * buckets may miss different keys: there {@link #tupleRestriction} names the buckets when that takes few connectives.
      */
     private static String bucketsRestriction(List<Grouped> chain, List<List<Object>> kept, int count) {
         List<Integer> named = new ArrayList<>(count);
@@ -11067,16 +11131,22 @@ public class InfinoAggregationProcessor {
                 conditions.add(level.within);
             }
         }
-        if (named.size() == count || kept.size() == 1) {
+        boolean missing = kept.stream().anyMatch(bucket -> named.stream().anyMatch(j -> bucket.get(j) == null));
+        if (named.size() == count && !missing || kept.size() == 1) {
             return tupleRestriction(chain, kept, count, true, null, null);
         }
-        if (!exact) {
+        if (!exact || missing) {
             String each = tupleRestriction(chain, kept, count, true, null, null);
             if (connectives(each) <= MAX_REPEATED_CONNECTIVES) {
                 return each;
             }
         }
-        if (!named.isEmpty()) {
+        if (missing) {
+            for (int j : named) {
+                List<List<Object>> keys = kept.stream().map(bucket -> bucket.subList(j, j + 1)).distinct().toList();
+                conditions.add(tupleRestriction(List.of(chain.get(j)), keys, 1, true, null, null));
+            }
+        } else if (!named.isEmpty()) {
             Set<List<Object>> tuples = new LinkedHashSet<>();
             kept.forEach(bucket -> tuples.add(named.stream().<Object>map(bucket::get).collect(Collectors.toList())));
             conditions.add(tupleRestriction(named.stream().map(chain::get).toList(), List.copyOf(tuples), named.size(), true, null, null));

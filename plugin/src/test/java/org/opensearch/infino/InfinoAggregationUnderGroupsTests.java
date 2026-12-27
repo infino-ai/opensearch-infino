@@ -15,12 +15,16 @@ import org.opensearch.common.settings.ClusterSettings;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.xcontent.XContentType;
 import org.opensearch.core.common.Strings;
+import org.opensearch.core.common.breaker.CircuitBreaker;
+import org.opensearch.core.common.breaker.CircuitBreakingException;
 import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
 import org.opensearch.core.index.Index;
+import org.opensearch.core.indices.breaker.CircuitBreakerService;
 import org.opensearch.core.xcontent.ToXContent;
 import org.opensearch.index.query.BoolQueryBuilder;
 import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryBuilders;
+import org.opensearch.indices.breaker.HierarchyCircuitBreakerService;
 import org.opensearch.search.SearchHit;
 import org.opensearch.script.Script;
 import org.opensearch.search.SearchModule;
@@ -67,9 +71,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.function.Function;
+import java.util.function.IntFunction;
 import java.util.function.IntPredicate;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
+import java.util.regex.Pattern;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
@@ -349,6 +355,36 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
         ran.sql.forEach(sql -> assertTrue(sql, InfinoAggregationProcessor.connectives(sql) < 40));
     }
 
+    /** A page over six sources, one an address, whose buckets miss every set of keys is read in short statements. */
+    public void testAPageMissingEverySetOfKeysIsReadInShortStatements() {
+        String table = "under_groups_missing";
+        int fields = 6;
+        int rows = 1 << fields;
+        String[] ids = IntStream.range(0, rows).mapToObj(Integer::toString).toArray(String[]::new);
+        String[] docs = IntStream.range(0, rows).mapToObj(i -> "{\"same\":\"same\"" + IntStream.range(0, fields).filter(f -> (i >> f & 1) == 1)
+            .mapToObj(f -> ",\"f" + f + "\":" + (f == 0 ? "\"10.0.0." + i + "\"" : String.valueOf(i))).collect(Collectors.joining()) + "}").toArray(String[]::new);
+        List<CompositeValuesSourceBuilder<?>> sources = new ArrayList<>();
+        IntStream.range(0, fields).forEach(f -> sources.add(new TermsValuesSourceBuilder("f" + f).field("f" + f).missingBucket(true)));
+        InfinoNative.dropTable(table);
+        try {
+            InfinoNative.ensureTable(table, "{\"properties\":{\"same\":{\"type\":\"keyword\"}" + IntStream.range(0, fields)
+                .mapToObj(f -> ",\"f" + f + "\":{\"type\":\"" + (f == 0 ? "ip" : "long") + "\"}").collect(Collectors.joining()) + "}}");
+            assertEquals(rows, InfinoNative.indexBatch(table, ids, docs, rows).ok());
+            SearchSourceBuilder source = new SearchSourceBuilder().size(0)
+                .aggregation(new CompositeAggregationBuilder("level", sources).size(rows).subAggregation(AggregationBuilders.terms("same").field("same")));
+            InfinoSqlStatements ran = new InfinoSqlStatements();
+            withStatements(ran, () -> {
+                List<CompositeAggregation.Bucket> buckets = List.copyOf(search(List.of(table), source).<CompositeAggregation>get("level").getBuckets());
+                assertEquals(rows, buckets.size());
+                buckets.forEach(bucket -> assertEquals(1, bucket.getAggregations().<Terms>get("same").getBuckets().get(0).getDocCount()));
+            });
+            assertTrue(ran.sql.size() + " statements", ran.sql.size() < 5);
+            ran.sql.forEach(sql -> assertTrue(sql.length() + " characters", sql.length() < 40_000));
+        } finally {
+            InfinoNative.dropTable(table);
+        }
+    }
+
     /** Each bucket of a page whose sources miss keys together or apart holds what its own documents give. */
     public void testBucketsMissingSeveralKeysHoldWhatTheirDocumentsGive() {
         AggregationBuilder page = new CompositeAggregationBuilder("level", List.of(
@@ -600,6 +636,181 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
             ran.add(statements.sql.size());
         }
         assertEquals(ran.get(0), ran.get(1));
+        ran.clear();
+        // A shard keeps more terms than these sizes ask for.
+        for (int size : List.of(20, 60)) {
+            InfinoSqlStatements statements = new InfinoSqlStatements();
+            AggregationBuilder level = AggregationBuilders.terms("level").field("many").size(size).subAggregation(
+                AggregationBuilders.filter("all", QueryBuilders.rangeQuery("n").gte(0)).subAggregation(AggregationBuilders.histogram("n").field("n").interval(1).minDocCount(1))
+            );
+            withStatements(statements, () -> withMaxBuckets(
+                size,
+                () -> expectThrows(MultiBucketConsumerService.TooManyBucketsException.class, () -> search(QueryBuilders.rangeQuery("n").gte(0), level))
+            ));
+            ran.add(statements.sql.size());
+        }
+        assertEquals(ran.get(0), ran.get(1));
+    }
+
+    /** What is under the terms a shard keeps past the request's size does not count against the most buckets of an answer. */
+    public void testBucketsPastTheSizeDoNotCount() {
+        int tags = 13;
+        for (int size : List.of(1, 2, 5)) {
+            for (boolean filtered : List.of(true, false)) {
+                AggregationBuilder rows = AggregationBuilders.histogram("rows").field("many").interval(1).minDocCount(1);
+                AggregationBuilder terms = AggregationBuilders.terms("tags").field("tag").size(size).subAggregation(
+                    filtered ? AggregationBuilders.filter("all", QueryBuilders.rangeQuery("n").gte(0)).subAggregation(rows) : rows
+                );
+                for (AggregationBuilder level : List.of(
+                    AggregationBuilders.histogram("level").field("n").interval(1).subAggregation(terms),
+                    AggregationBuilders.composite("level", List.of(new TermsValuesSourceBuilder("n").field("n"))).size(200).subAggregation(terms)
+                )) {
+                    String whole = shown(search(QueryBuilders.matchAllQuery(), level));
+                    // The reduce counts what is under one parent's surplus terms until it drops them.
+                    int underOne = tags * (1 + ROWS / 101 / tags + 1);
+                    withMaxBuckets(whole.split("doc_count\"").length + underOne, () -> assertEquals(whole, shown(search(QueryBuilders.matchAllQuery(), level))));
+                    withMaxBuckets(10, () -> expectThrows(MultiBucketConsumerService.TooManyBucketsException.class, () -> search(QueryBuilders.matchAllQuery(), level)));
+                }
+            }
+        }
+    }
+
+    /** Terms past the size leave room for those within it under more buckets than are read at once, and in the read that names the buckets kept. */
+    public void testSurplusTermsUnderManyBuckets() {
+        String table = "under_groups_surplus";
+        int parents = 1_250;
+        int rows = parents * 12;
+        InfinoNative.dropTable(table);
+        try {
+            InfinoNative.ensureTable(table, "{\"properties\":{\"i\":{\"type\":\"long\"},\"p\":{\"type\":\"long\"},\"four\":{\"type\":\"keyword\"},\"three\":{\"type\":\"keyword\"},"
+                + "\"g\":{\"type\":\"long\"},\"tag\":{\"type\":\"keyword\"},\"n\":{\"type\":\"long\"},\"rank\":{\"type\":\"long\"},\"at\":{\"type\":\"date\"}}}");
+            String[] ids = IntStream.range(0, rows).mapToObj(Integer::toString).toArray(String[]::new);
+            String[] docs = IntStream.range(0, rows).mapToObj(i -> "{\"i\":" + i + ",\"p\":" + i / 12 + ",\"four\":\"f" + i % 12 / 3 + "\",\"three\":\"t" + i % 3
+                + "\",\"g\":" + i / 100 + ",\"tag\":\"g" + i % 100 / 25 + "\",\"n\":" + i % 25 + ",\"rank\":" + (i / 100 + i % 100 / 25) % 4 + ",\"at\":" + (START + 60_000L * (i < 1_200 ? i / 2 * 24 : i - 1_199 + (i - 1_200) / 23)) + "}").toArray(String[]::new);
+            assertEquals(rows, InfinoNative.indexBatch(table, ids, docs, rows).ok());
+            QueryBuilder all = QueryBuilders.matchAllQuery();
+            AggregationBuilder one = AggregationBuilders.histogram("p").field("p").interval(1).subAggregation(AggregationBuilders.terms("four").field("four").size(1));
+            IntFunction<AggregationBuilder> two = kept -> AggregationBuilders.histogram("p").field("p").interval(1)
+                .subAggregation(AggregationBuilders.terms("four").field("four").size(1).subAggregation(AggregationBuilders.terms("three").field("three").size(1).shardSize(kept)));
+            // The reduce holds one parent's surplus beside the buckets of the answer: at most 4 terms and the 3 under each.
+            assertServedWithin(parents * 2 + 16, table, all, one);
+            // The lower level keeps a surplus of its own, then none: what is under the upper one's is read either way.
+            assertServedWithin(parents * 3 + 16, table, all, two.apply(3));
+            assertServedWithin(parents * 3 + 16, table, all, two.apply(1));
+            // Of 4 tags a shard keeps 2, not the same under each bucket: the groups of all 4 pass twice the limit, those of the 2 only the limit.
+            AggregationBuilder named = AggregationBuilders.histogram("g").field("g").interval(1)
+                .subAggregation(AggregationBuilders.terms("tag").field("tag").size(1).shardSize(2).order(BucketOrder.aggregation("rank", false)).subAggregation(AggregationBuilders.max("rank").field("rank")).subAggregation(AggregationBuilders.histogram("n").field("n").interval(1).minDocCount(1)));
+            assertServedWithin(60 * (2 + 25) + 60, table, QueryBuilders.rangeQuery("i").lt(6_000), named);
+            // What is under every term of the first level counts, so no more than the limit is read of it.
+            AggregationBuilder first = AggregationBuilders.terms("tag").field("tag").size(1).subAggregation(AggregationBuilders.histogram("i").field("i").interval(1).minDocCount(1));
+            InfinoSqlStatements read = new InfinoSqlStatements();
+            withStatements(read, () -> withMaxBuckets(5_000, () -> expectThrows(MultiBucketConsumerService.TooManyBucketsException.class, () -> search(List.of(table), searching(all, first)))));
+            assertEquals(5_001, mostRead(read));
+            Supplier<AggregationBuilder> held = () -> AggregationBuilders.filter("held", QueryBuilders.rangeQuery("i").gte(0)).subAggregation(AggregationBuilders.histogram("i").field("i").interval(1).minDocCount(1));
+            // 600 minutes hold two rows, and the minutes between more rows than the limit. Stock counts those too and refuses; here they are left out.
+            assertServedWithin(2_450, table, all, AggregationBuilders.dateHistogram("at").field("at").fixedInterval(DateHistogramInterval.MINUTE).minDocCount(2).subAggregation(held.get()));
+            // Here the minutes between hold more than eleven times the limit.
+            assertServedWithin(1_210, table, all, AggregationBuilders.dateHistogram("at").field("at").fixedInterval(DateHistogramInterval.MINUTE).minDocCount(2)
+                .subAggregation(AggregationBuilders.histogram("g").field("g").interval(1).minDocCount(1)));
+            // A page whose own buckets hold too many is refused at once, not a bucket at a time.
+            AggregationBuilder page = AggregationBuilders.composite("page", List.of(new DateHistogramValuesSourceBuilder("at").field("at").fixedInterval(DateHistogramInterval.MINUTE))).size(1_000).subAggregation(held.get());
+            InfinoSqlStatements statements = new InfinoSqlStatements();
+            withStatements(statements, () -> withMaxBuckets(1_010, () -> expectThrows(MultiBucketConsumerService.TooManyBucketsException.class, () -> search(List.of(table), searching(all, page)))));
+            assertTrue(statements.sql.size() + " statements", statements.sql.size() < 10);
+        } finally {
+            InfinoNative.dropTable(table);
+        }
+    }
+
+    /** A term left out may hold more buckets than the one kept, as the term of the most rows may have them all in one. */
+    public void testSurplusTermsOfMoreBucketsThanTheOneKept() {
+        String table = "under_groups_uneven";
+        int parents = 30;
+        int each = 170;
+        InfinoNative.dropTable(table);
+        try {
+            InfinoNative.ensureTable(table, "{\"properties\":{\"p\":{\"type\":\"long\"},\"tag\":{\"type\":\"keyword\"},\"n\":{\"type\":\"long\"}}}");
+            String[] ids = IntStream.range(0, parents * each).mapToObj(Integer::toString).toArray(String[]::new);
+            // Under each parent: 20 rows of one tag in one bucket, and 10 tags of 15 rows in as many buckets.
+            String[] docs = IntStream.range(0, parents * each).mapToObj(i -> "{\"p\":" + i / each + ",\"tag\":\"" + (i % each < 20 ? "top" : "t" + i % each % 10) + "\",\"n\":" + (i % each < 20 ? 0 : (i % each - 20) / 10) + "}").toArray(String[]::new);
+            assertEquals(docs.length, InfinoNative.indexBatch(table, ids, docs, docs.length).ok());
+            AggregationBuilder tags = AggregationBuilders.terms("tag").field("tag").size(1).subAggregation(AggregationBuilders.histogram("n").field("n").interval(1).minDocCount(1));
+            // Each parent's bucket, its tag and that tag's one bucket, beside the 10 other tags of one parent and what is under them.
+            assertServedWithin(parents * 3 + 10 * 16, table, QueryBuilders.matchAllQuery(), AggregationBuilders.histogram("p").field("p").interval(1).subAggregation(tags));
+        } finally {
+            InfinoNative.dropTable(table);
+        }
+    }
+
+    /** Under many buckets a terms level is served when only the groups under a term left out pass the limit. */
+    public void testTermsUnderManyBucketsOfATermLeftOut() {
+        String table = "under_groups_left_out";
+        int parents = 1_001;
+        int kept = 2 * parents;
+        int left = 2_200;
+        InfinoNative.dropTable(table);
+        try {
+            InfinoNative.ensureTable(table, "{\"properties\":{\"p\":{\"type\":\"long\"},\"tag\":{\"type\":\"keyword\"},\"k\":{\"type\":\"long\"}}}");
+            String[] ids = IntStream.range(0, kept + left).mapToObj(Integer::toString).toArray(String[]::new);
+            // Even parents keep tag a and odd ones tag b, each with one key; the many keys are under tag b of even ones.
+            // More rows than a search reads whole, so the levels are statements.
+            String[] docs = IntStream.range(0, kept + left).mapToObj(i -> i < kept
+                ? "{\"p\":" + i % parents + ",\"tag\":\"" + (i % parents % 2 == 0 ? "a" : "b") + "\",\"k\":0}"
+                : "{\"p\":" + (i - kept) % (parents / 2) * 2 + ",\"tag\":\"b\",\"k\":" + i + "}").toArray(String[]::new);
+            assertEquals(docs.length, InfinoNative.indexBatch(table, ids, docs, docs.length).ok());
+            for (BucketOrder order : List.of(BucketOrder.key(true), BucketOrder.count(false))) {
+                AggregationBuilder keys = AggregationBuilders.terms("k").field("k").size(5).shardSize(5).order(order);
+                assertServedWithin(3 * parents, table, QueryBuilders.matchAllQuery(), AggregationBuilders.histogram("p").field("p").interval(1)
+                    .subAggregation(AggregationBuilders.terms("tag").field("tag").size(1).order(BucketOrder.key(true)).subAggregation(AggregationBuilders.filter("f", QueryBuilders.matchAllQuery()).subAggregation(keys))));
+            }
+        } finally {
+            InfinoNative.dropTable(table);
+        }
+    }
+
+    /** Many groups of a level are charged to the request breaker: they are refused where it has no room, and given back when the search ends. */
+    public void testManyGroupsAreChargedToTheRequestBreaker() {
+        String table = "under_groups_charged";
+        int rows = 2_000;
+        InfinoNative.dropTable(table);
+        CircuitBreakerService before = InfinoServices.breakers();
+        try {
+            InfinoNative.ensureTable(table, "{\"properties\":{\"i\":{\"type\":\"long\"},\"g\":{\"type\":\"long\"}}}");
+            String[] ids = IntStream.range(0, rows).mapToObj(Integer::toString).toArray(String[]::new);
+            assertEquals(rows, InfinoNative.indexBatch(table, ids, IntStream.range(0, rows).mapToObj(i -> "{\"i\":" + i + ",\"g\":" + i % 7 + "}").toArray(String[]::new), rows).ok());
+            SearchSourceBuilder source = searching(QueryBuilders.matchAllQuery(), AggregationBuilders.histogram("i").field("i").interval(1).subAggregation(AggregationBuilders.histogram("g").field("g").interval(1).minDocCount(1)));
+            for (String limit : List.of("100kb", "10mb")) {
+                Settings settings = Settings.builder().put("indices.breaker.total.use_real_memory", false).put("indices.breaker.request.limit", limit).build();
+                CircuitBreakerService node = new HierarchyCircuitBreakerService(settings, List.of(), new ClusterSettings(settings, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS));
+                InfinoServices.breakers(node);
+                if (limit.equals("100kb")) {
+                    expectThrows(CircuitBreakingException.class, () -> search(List.of(table), source));
+                } else {
+                    search(List.of(table), source);
+                }
+                assertEquals(0, node.getBreaker(CircuitBreaker.REQUEST).getUsed());
+            }
+        } finally {
+            InfinoServices.breakers(before);
+            InfinoNative.dropTable(table);
+        }
+    }
+
+    /** That a node of {@code most} buckets answers as one without a limit does, and no statement reads past the bound that protects memory. */
+    private void assertServedWithin(int most, String table, QueryBuilder query, AggregationBuilder aggregation) {
+        String whole = shown(search(List.of(table), searching(query, aggregation)));
+        InfinoSqlStatements statements = new InfinoSqlStatements();
+        withStatements(statements, () -> withMaxBuckets(most, () -> assertEquals(whole, shown(search(List.of(table), searching(query, aggregation))))));
+        assertTrue(statements.sql.toString(), mostRead(statements) <= 11L * MultiBucketConsumerService.DEFAULT_MAX_BUCKETS + 1);
+    }
+
+    /** The largest LIMIT among {@code statements}. */
+    private static long mostRead(InfinoSqlStatements statements) {
+        return statements.sql.stream().flatMap(sql -> Pattern.compile(" LIMIT (\\d+)").matcher(sql).results()).mapToLong(limit -> Long.parseLong(limit.group(1))).max().orElseThrow();
+    }
+
+    private static SearchSourceBuilder searching(QueryBuilder query, AggregationBuilder aggregation) {
+        return new SearchSourceBuilder().size(0).query(query).aggregation(aggregation);
     }
 
     /** What is under the few buckets kept is right when the groups of the others alone pass the most a statement reads, whatever dates they are at. */
@@ -740,7 +951,7 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
     }
 
     private static Aggregations search(QueryBuilder query, AggregationBuilder aggregation) {
-        return aggregations(new SearchSourceBuilder().size(0).query(query).aggregation(aggregation));
+        return aggregations(searching(query, aggregation));
     }
 
     private static Aggregations aggregations(SearchSourceBuilder source) {

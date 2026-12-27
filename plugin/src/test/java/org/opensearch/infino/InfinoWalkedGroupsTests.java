@@ -850,10 +850,9 @@ public class InfinoWalkedGroupsTests extends OpenSearchTestCase {
                 }
             }
             AggregationBuilder tooMany = AggregationBuilders.histogram("a").field("n").interval(20).subAggregation(
-                AggregationBuilders.terms("t").field("n").size(20).subAggregation(AggregationBuilders.max("m").field("n"))
+                AggregationBuilders.terms("t").field("n").size(20).shardSize(20).subAggregation(AggregationBuilders.max("m").field("n"))
             );
-            Exception refused = expectThrows(RuntimeException.class, () -> evaluate(tooMany, QueryBuilders.matchAllQuery()));
-            assertTrue(refused.toString(), refused.getMessage().contains("would read more than 65535 groups under 3500 buckets"));
+            expectThrows(MultiBucketConsumerService.TooManyBucketsException.class, () -> evaluate(tooMany, QueryBuilders.matchAllQuery()));
         });
     }
 
