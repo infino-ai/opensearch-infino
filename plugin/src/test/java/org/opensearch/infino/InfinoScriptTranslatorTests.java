@@ -58,7 +58,7 @@ public class InfinoScriptTranslatorTests extends OpenSearchTestCase {
     public void testComparisonsAndLogic() {
         Sql s = sql("doc['price'].value > 10 && !(doc['qty'].value == 0) || doc['name'].value != null");
         assertEquals(SqlType.BOOL, s.type());
-        assertEquals("(((\"price\" > 10) AND NOT ((\"qty\" = 0))) OR (\"name\" IS NOT NULL))", s.expr());
+        assertEquals("(((\"price\" > 10) AND (NOT ((\"qty\" = 0)))) OR (\"name\" IS NOT NULL))", s.expr());
         assertEquals("(\"price\" <> 5.5)", sql("doc['price'].value != 5.5").expr());
     }
 
