@@ -153,6 +153,7 @@ final class InfinoAggregationWire {
     static DoubleTerms doubleTerms(
         String name,
         Map<String, Object> metadata,
+        DocValueFormat format,
         BucketOrder order,
         int requiredSize,
         int shardSize,
@@ -172,7 +173,7 @@ final class InfinoAggregationWire {
             out.writeVLong(minDocCount);
             // InternalMappedTerms.writeTermTypeInfoTo
             out.writeZLong(docCountError);
-            out.writeNamedWriteable(DocValueFormat.RAW);
+            out.writeNamedWriteable(format);
             out.writeVInt(shardSize);
             out.writeBoolean(false); // show term doc count error
             out.writeVLong(otherDocCount);

@@ -3538,14 +3538,13 @@ public class InfinoAggregationProcessor {
     }
 
     /** How a date histogram keys its buckets. */
-    record DateKey(DocValueFormat format, Rounding rounding, LongBounds bounds, boolean keyed, long offset) {}
+    record DateKey(Rounding rounding, LongBounds bounds, boolean keyed, long offset) {}
 
     /**
-     * How a numeric histogram keys its buckets: {@code format} prints a key
-     * (a date's for a date field), and {@code min} and {@code max} are its
-     * extended bounds, or infinities where none is given.
+     * How a numeric histogram keys its buckets: {@code min} and {@code max}
+     * are its extended bounds, or infinities where none is given.
      */
-    record HistKey(double interval, double offset, boolean keyed, DocValueFormat format, double min, double max) {}
+    record HistKey(double interval, double offset, boolean keyed, double min, double max) {}
 
     /**
      * A terms level's include/exclude ({@code filter}, which keeps some keys
@@ -3565,6 +3564,8 @@ public class InfinoAggregationProcessor {
         /** The count a group read here needs: for one part of a search over several, only what a shard asks ({@link #shardOfMany}). */
         final long minDocCount;
         final String orderTemplate;
+        /** How a number or a date that is a key prints. */
+        final DocValueFormat format;
         final DateKey date;
         final HistKey hist;
         /** A terms level's include/exclude; null for none, or for one that keeps every key. */
@@ -3589,6 +3590,7 @@ public class InfinoAggregationProcessor {
             int size,
             long minDocCount,
             String orderTemplate,
+            DocValueFormat format,
             DateKey date,
             HistKey hist,
             Filtering filtering,
@@ -3602,6 +3604,7 @@ public class InfinoAggregationProcessor {
             this.size = size;
             this.minDocCount = minDocCount;
             this.orderTemplate = orderTemplate;
+            this.format = format;
             this.date = date;
             this.hist = hist;
             this.filtering = filtering;
@@ -3684,7 +3687,10 @@ public class InfinoAggregationProcessor {
                 throw new Unsupported("aggregation [" + t.getName() + "] has an order the table cannot sort by: " + t.order());
             }
             long minDocCount = shardOfMany ? shardMinDocCount(t) : t.minDocCount();
-            return new Grouped(t, leaves, child, c, keyExpr, kind, true, shardSize(t), minDocCount, order, null, null, filtering, null);
+            // Stock reads a script's keys as text unless the request says otherwise, and text takes no format.
+            boolean text = t.field() == null && (t.userValueTypeHint() == null || t.userValueTypeHint() == ValueType.STRING);
+            DocValueFormat format = text ? DocValueFormat.RAW : valueFormat(t, c, cols, table);
+            return new Grouped(t, leaves, child, c, keyExpr, kind, true, shardSize(t), minDocCount, order, format, null, null, filtering, null);
         }
 
         /** How a terms level's include/exclude values are read against its key of {@code kind}: an ip field's as addresses. */
@@ -3807,8 +3813,8 @@ public class InfinoAggregationProcessor {
             if (dh.order() != null && !reduceSorts(dh.order(), dh)) {
                 throw new Unsupported("aggregation [" + dh.getName() + "] has an order other than by count, key or one of its sub-aggregations");
             }
-            DateKey date = new DateKey(format, expr.rounding(), bounds, dh.keyed(), dh.offset());
-            return new Grouped(dh, leaves, child, c, expr.keyExpr(), KeyKind.DATE, false, Integer.MAX_VALUE, shardOfMany ? 0 : dh.minDocCount(), "{key} ASC", date, null, null, within);
+            DateKey date = new DateKey(expr.rounding(), bounds, dh.keyed(), dh.offset());
+            return new Grouped(dh, leaves, child, c, expr.keyExpr(), KeyKind.DATE, false, Integer.MAX_VALUE, shardOfMany ? 0 : dh.minDocCount(), "{key} ASC", format, date, null, null, within);
         }
 
         static Grouped histogram(
@@ -3847,8 +3853,8 @@ public class InfinoAggregationProcessor {
             // As a stock shard sends them: by key, ascending. The reduce fills the empty buckets
             // between the keys, then sorts every bucket by the requested order.
             String order = "{key} ASC";
-            HistKey hist = new HistKey(h.interval(), h.offset(), h.keyed(), valueFormat(h, c, cols, table), h.minBound(), h.maxBound());
-            return new Grouped(h, leaves, child, c, keyExpr, KeyKind.DOUBLE, false, Integer.MAX_VALUE, shardOfMany ? 0 : h.minDocCount(), order, null, hist, null, within);
+            HistKey hist = new HistKey(h.interval(), h.offset(), h.keyed(), h.minBound(), h.maxBound());
+            return new Grouped(h, leaves, child, c, keyExpr, KeyKind.DOUBLE, false, Integer.MAX_VALUE, shardOfMany ? 0 : h.minDocCount(), order, valueFormat(h, c, cols, table), null, hist, null, within);
         }
 
         /** Whether {@code order} reads only bucket counts and keys, which the reduce sorts the buckets by as stock does. */
@@ -4771,7 +4777,7 @@ public class InfinoAggregationProcessor {
                 switch (keyKind) {
                     case STR, BOOL -> sBuckets.add(new StringTerms.Bucket(new BytesRef(source.shown(key)), docCount, subs, false, 0L, DocValueFormat.RAW));
                     case IP -> sBuckets.add(new StringTerms.Bucket(InfinoIp.encoded(key), docCount, subs, false, 0L, DocValueFormat.IP));
-                    case LONG, DATE -> lBuckets.add(new LongTerms.Bucket(asLong(key), docCount, subs, false, 0L, DocValueFormat.RAW));
+                    case LONG, DATE -> lBuckets.add(new LongTerms.Bucket(asLong(key), docCount, subs, false, 0L, format));
                     case DOUBLE -> dBuckets.add(new InfinoAggregationWire.DoubleBucket(asDouble(key, 0.0), docCount, subs));
                 }
             }
@@ -4802,9 +4808,9 @@ public class InfinoAggregationProcessor {
                 case STR, BOOL -> new StringTerms(t.getName(), t.order(), t.order(), metadataOf(t), DocValueFormat.RAW, size, false, otherDocCount, sBuckets, missed, thresholds);
                 // As stock buckets an ip field: by the 16-byte form, which the reduce orders and the format prints.
                 case IP -> new StringTerms(t.getName(), t.order(), t.order(), metadataOf(t), DocValueFormat.IP, size, false, otherDocCount, sBuckets, missed, thresholds);
-                case LONG, DATE -> new LongTerms(t.getName(), t.order(), t.order(), metadataOf(t), DocValueFormat.RAW, size, false, otherDocCount, lBuckets, missed, thresholds);
+                case LONG, DATE -> new LongTerms(t.getName(), t.order(), t.order(), metadataOf(t), format, size, false, otherDocCount, lBuckets, missed, thresholds);
                 // The double bucket class is not public in every release built against; the object comes through its stream form.
-                case DOUBLE -> InfinoAggregationWire.doubleTerms(t.getName(), metadataOf(t), t.order(), t.size(), size, t.minDocCount(), otherDocCount, dBuckets, missed);
+                case DOUBLE -> InfinoAggregationWire.doubleTerms(t.getName(), metadataOf(t), format, t.order(), t.size(), size, t.minDocCount(), otherDocCount, dBuckets, missed);
             };
         }
 
@@ -4815,7 +4821,7 @@ public class InfinoAggregationProcessor {
                 if (key == null) {
                     continue;
                 }
-                buckets.add(new InternalDateHistogram.Bucket(asLong(key), asLong(row.get("doc_count")), date.keyed(), date.format(), subsOf.apply(row)));
+                buckets.add(new InternalDateHistogram.Bucket(asLong(key), asLong(row.get("doc_count")), date.keyed(), format, subsOf.apply(row)));
             }
             DateHistogramAggregationBuilder dh = (DateHistogramAggregationBuilder) builder;
             InternalAggregations empty = dh.minDocCount() == 0 ? emptySubs() : null;
@@ -4830,7 +4836,7 @@ public class InfinoAggregationProcessor {
                 date.rounding().withoutOffset(),
                 empty,
                 date.bounds(),
-                date.format(),
+                format,
                 date.keyed()
             );
         }
@@ -4842,13 +4848,13 @@ public class InfinoAggregationProcessor {
                 if (key == null) {
                     continue;
                 }
-                buckets.add(new InternalHistogram.Bucket(asDouble(key, 0.0), asLong(row.get("doc_count")), hist.keyed(), hist.format(), subsOf.apply(row)));
+                buckets.add(new InternalHistogram.Bucket(asDouble(key, 0.0), asLong(row.get("doc_count")), hist.keyed(), format, subsOf.apply(row)));
             }
             HistogramAggregationBuilder h = (HistogramAggregationBuilder) builder;
             InternalHistogram.EmptyBucketInfo empty = h.minDocCount() == 0
                 ? new InternalHistogram.EmptyBucketInfo(hist.interval(), hist.offset(), hist.min(), hist.max(), emptySubs())
                 : null;
-            return new InternalHistogram(h.getName(), buckets, h.order(), h.minDocCount(), empty, hist.format(), hist.keyed(), metadataOf(h));
+            return new InternalHistogram(h.getName(), buckets, h.order(), h.minDocCount(), empty, format, hist.keyed(), metadataOf(h));
         }
     }
 
@@ -4930,7 +4936,7 @@ public class InfinoAggregationProcessor {
             if (!c.isNumeric()) {
                 throw new Unsupported("aggregation [" + r.getName() + "] needs a numeric value, " + c.label() + " is " + c.typeName());
             }
-            DocValueFormat format = r.format() == null ? DocValueFormat.RAW : new DocValueFormat.Decimal(r.format());
+            DocValueFormat format = Grouped.valueFormat(r, c, cols, table);
             List<ExplicitBucket> buckets = new ArrayList<>();
             for (RangeAggregator.Range range : r.ranges()) {
                 double from = number(range.getFromAsString(), range.getFrom(), format, now, r.getName());
@@ -4938,7 +4944,7 @@ public class InfinoAggregationProcessor {
                 buckets.add(new ExplicitBucket(range.getKey(), between(c, from, to), from, to));
             }
             buckets.sort(BY_BOUNDS);
-            return new Explicit(r, leaves, child, ExplicitKind.RANGE, buckets, r.keyed(), DocValueFormat.RAW);
+            return new Explicit(r, leaves, child, ExplicitKind.RANGE, buckets, r.keyed(), format);
         }
 
         /** A range bound as stock reads it: the string, in the aggregation's format, when given, else the number. */
@@ -5089,6 +5095,8 @@ public class InfinoAggregationProcessor {
         final String table;
         final Source source;
         final KeyKind keyKind;
+        /** How a number or a date that is a key prints. */
+        final DocValueFormat format;
         final String backgroundWhere;
         final int candidates;
         final long minDocCount;
@@ -5104,6 +5112,7 @@ public class InfinoAggregationProcessor {
             String table,
             Source source,
             KeyKind keyKind,
+            DocValueFormat format,
             String backgroundWhere,
             int candidates,
             long minDocCount,
@@ -5114,6 +5123,7 @@ public class InfinoAggregationProcessor {
             this.table = table;
             this.source = source;
             this.keyKind = keyKind;
+            this.format = format;
             this.backgroundWhere = backgroundWhere;
             this.candidates = candidates;
             this.minDocCount = minDocCount;
@@ -5148,7 +5158,7 @@ public class InfinoAggregationProcessor {
             int candidates = Math.min(MAX_TERMS_SIZE, Math.max(thresholds.getShardSize(), thresholds.getRequiredSize()));
             String background = backgroundWhere(st, cols, table, now);
             SignificanceHeuristic heuristic = st.significanceHeuristic() == null ? new JLHScore() : st.significanceHeuristic();
-            return new Significant(st, leaves, child, table, c, kind, background, candidates, thresholds.getMinDocCount(), heuristic, thresholds);
+            return new Significant(st, leaves, child, table, c, kind, Grouped.valueFormat(st, c, cols, table), background, candidates, thresholds.getMinDocCount(), heuristic, thresholds);
         }
 
         /** The background filter of {@code st} over {@code table} as a predicate; every row when it names none. */
@@ -5281,7 +5291,7 @@ public class InfinoAggregationProcessor {
                 InternalAggregations subs = subs(c.row(), topHits.get(i), nested.get(i));
                 out.add(new InfinoAggregationWire.SignificantLongBucket(asLong(c.key()), c.subsetDf(), c.supersetDf(), subs));
             }
-            return InfinoAggregationWire.significantLongTerms(name, meta, thresholds.getRequiredSize(), minDocCount, DocValueFormat.RAW, subsetSize, supersetSize, heuristic, out);
+            return InfinoAggregationWire.significantLongTerms(name, meta, thresholds.getRequiredSize(), minDocCount, format, subsetSize, supersetSize, heuristic, out);
         }
 
         @Override

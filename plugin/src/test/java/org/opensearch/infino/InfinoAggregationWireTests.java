@@ -49,6 +49,7 @@ public class InfinoAggregationWireTests extends OpenSearchTestCase {
         DoubleTerms terms = InfinoAggregationWire.doubleTerms(
             "t",
             Map.of(),
+            new DocValueFormat.Decimal("0.0"),
             BucketOrder.count(false),
             10,
             25,
@@ -62,6 +63,7 @@ public class InfinoAggregationWireTests extends OpenSearchTestCase {
         List<? extends Terms.Bucket> buckets = ((Terms) terms).getBuckets();
         assertEquals(2, buckets.size());
         assertEquals(1.5, buckets.get(0).getKeyAsNumber().doubleValue(), 0.0);
+        assertEquals("1.5", buckets.get(0).getKeyAsString());
         assertEquals(4, buckets.get(0).getDocCount());
         assertEquals(2.25, buckets.get(1).getKeyAsNumber().doubleValue(), 0.0);
         assertEquals(7, terms.getSumOfOtherDocCounts());

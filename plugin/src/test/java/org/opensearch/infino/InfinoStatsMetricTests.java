@@ -165,6 +165,36 @@ public class InfinoStatsMetricTests extends OpenSearchTestCase {
         }
     }
 
+    /** A key that is a date prints in its field's format or the request's, one that is a number only in the request's, as do a range's ends. */
+    public void testAKeyPrintsInItsFormat() {
+        index(TABLE, List.of("{\"t\":1700000000810,\"l\":7,\"d\":1.5}", "{\"t\":1700000600000,\"l\":8,\"d\":2.25,\"year\":978307200000}"));
+        index(OTHER, List.of("{\"t\":1690000000000,\"l\":2}"));
+        Script number = new Script("doc['l'].value");
+        Map<AggregationBuilder, String> cases = new LinkedHashMap<>();
+        cases.put(AggregationBuilders.terms("m").field("t"), "\"key\":1690000000000,\"key_as_string\":\"2023-07-22T04:26:40.000Z\"");
+        cases.put(AggregationBuilders.terms("m").field("t").format("yyyy-MM"), "\"key\":1700000000810,\"key_as_string\":\"2023-11\"");
+        cases.put(AggregationBuilders.terms("m").field("year"), "\"key\":978307200000,\"key_as_string\":\"2001\"");
+        cases.put(AggregationBuilders.terms("m").field("l").format("0.0"), "\"key\":7,\"key_as_string\":\"7.0\"");
+        cases.put(AggregationBuilders.terms("m").field("d").format("0.00"), "\"key\":1.5,\"key_as_string\":\"1.50\"");
+        cases.put(AggregationBuilders.terms("m").script(number).userValueTypeHint(ValueType.LONG).format("0.0"), "\"key\":7,\"key_as_string\":\"7.0\"");
+        cases.put(AggregationBuilders.terms("m").script(number).userValueTypeHint(ValueType.DATE), "\"key\":7,\"key_as_string\":\"1970-01-01T00:00:00.007Z\"");
+        cases.put(AggregationBuilders.significantTerms("m").field("t").minDocCount(1), "\"key\":1700000600000,\"key_as_string\":\"2023-11-14T22:23:20.000Z\"");
+        cases.put(AggregationBuilders.significantTerms("m").field("l").minDocCount(1).format("0.0"), "\"key\":8,\"key_as_string\":\"8.0\"");
+        cases.put(AggregationBuilders.range("m").field("l").format("0.0").addUnboundedTo(8).addUnboundedFrom(8), "\"key\":\"*-8.0\",\"to\":8.0,\"to_as_string\":\"8.0\"");
+        cases.put(AggregationBuilders.range("m").script(number).userValueTypeHint(ValueType.DATE).format("yyyy").addUnboundedTo(8), "\"key\":\"*-1970\",\"to\":8.0,\"to_as_string\":\"1970\"");
+        cases.forEach((level, text) -> {
+            String shown = search(new SearchSourceBuilder().size(0).query(QueryBuilders.rangeQuery("l").gte(level.getType().equals("significant_terms") ? 8 : 0)).aggregation(level), TABLE, OTHER)
+                .response()
+                .toString();
+            assertTrue(level + " gives " + shown, shown.contains(text));
+        });
+        assertEquals("7.0", ((Terms) run(AggregationBuilders.terms("m").field("l").format("0.0"))).getBuckets().get(0).getKeyAsString());
+        for (AggregationBuilder plain : List.of(AggregationBuilders.terms("m").field("l"), AggregationBuilders.terms("m").script(number).format("0.0"), AggregationBuilders.terms("m").script(number).userValueTypeHint(ValueType.STRING).format("0.0"))) {
+            String shown = search(new SearchSourceBuilder().size(0).aggregation(plain), TABLE, OTHER).response().toString();
+            assertFalse(shown, shown.contains("as_string"));
+        }
+    }
+
     /** The whole search over {@code tables}, each an index of its own, reduced and rendered as the response stock sends. */
     private static InfinoSearch.Searched search(SearchSourceBuilder source, String... tables) {
         List<Index> indices = new ArrayList<>();
