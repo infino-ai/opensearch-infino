@@ -700,8 +700,9 @@ final class InfinoRangeField {
 
         /** The rows with a range reaching the bucket of values from {@code start} up to {@code end}, which it excludes. */
         String reaching(double start, double end) {
-            String s = range.literal(start);
-            String e = range.literal(end);
+            // A bound of whole ranges is the next whole number: a literal of one drops the fraction.
+            String s = range.literal(range.kind == Kind.FLOAT ? start : Math.ceil(start));
+            String e = range.literal(range.kind == Kind.FLOAT ? end : Math.ceil(end));
             return range.pairs(false, (l, h) -> "(" + l + " < " + e + " AND " + h + " >= " + s + ")");
         }
 

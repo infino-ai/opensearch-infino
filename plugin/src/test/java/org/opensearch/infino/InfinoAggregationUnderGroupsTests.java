@@ -72,11 +72,12 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
         InfinoNative.dropTable(TABLE);
         InfinoNative.ensureTable(TABLE, "{\"properties\":{\"few\":{\"type\":\"integer\"},\"many\":{\"type\":\"integer\"},\"n\":{\"type\":\"long\"},"
             + "\"tag\":{\"type\":\"keyword\"},\"several\":{\"type\":\"keyword\"},\"message\":{\"type\":\"text\"},\"at\":{\"type\":\"date\"},"
-            + "\"numbers\":{\"type\":\"long\"},\"same\":{\"type\":\"keyword\"}}}");
+            + "\"numbers\":{\"type\":\"long\"},\"same\":{\"type\":\"keyword\"},\"span\":{\"type\":\"integer_range\"}}}");
         String[] ids = IntStream.range(0, ROWS).mapToObj(Integer::toString).toArray(String[]::new);
         String[] docs = IntStream.range(0, ROWS).mapToObj(i -> "{\"few\":" + i % FEW + ",\"many\":" + i % MANY + ",\"n\":" + i * 7 % 101
             + (i % 11 == 0 ? "" : ",\"tag\":\"t" + i % 13 + "\"") + ",\"several\":[\"s" + i % 3 + "\",\"s" + i % 7 + "\"],\"message\":\"" + (i % 17 == 0 ? "rare word" : "word")
-            + "\",\"at\":" + (START + i * 60_000L) + ",\"numbers\":[" + i % 9 + "," + i % 31 + "],\"same\":\"same\"}").toArray(String[]::new);
+            + "\",\"at\":" + (START + i * 60_000L) + ",\"numbers\":[" + i % 9 + "," + i % 31 + "],\"same\":\"same\""
+            + ",\"span\":{\"gte\":" + i % 20 + ",\"lte\":" + (i % 20 + i % 7) + "}}").toArray(String[]::new);
         assertEquals(ROWS, InfinoNative.indexBatch(TABLE, ids, docs, ROWS).ok());
     }
 
@@ -243,6 +244,23 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
             InfinoServices.bind(null, null);
             clusters.close();
             terminate(pool);
+        }
+    }
+
+    /** Whole ranges in the buckets of a histogram whose interval is not whole. */
+    public void testWholeRangesUnderAFractionalInterval() {
+        MultiBucketsAggregation level = search(
+            QueryBuilders.matchAllQuery(),
+            AggregationBuilders.histogram("level").field("span").interval(2.5).minDocCount(1)
+                .subAggregation(AggregationBuilders.filter("all", QueryBuilders.existsQuery("n")).subAggregation(AggregationBuilders.significantTerms("odd").field("same")))
+        ).get("level");
+        for (MultiBucketsAggregation.Bucket bucket : level.getBuckets()) {
+            double low = ((Number) bucket.getKey()).doubleValue();
+            long rows = IntStream.range(0, ROWS).filter(i -> i % 20 < low + 2.5 && i % 20 + i % 7 >= low).count();
+            assertEquals(rows, bucket.getDocCount());
+            Filter all = ((Aggregations) bucket.getAggregations()).get("all");
+            assertEquals(rows, all.getDocCount());
+            assertNotNull(all.getAggregations().get("odd"));
         }
     }
 
