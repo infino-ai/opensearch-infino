@@ -37,6 +37,7 @@ import org.opensearch.search.aggregations.bucket.range.RangeAggregationBuilder;
 import org.opensearch.search.aggregations.bucket.terms.Terms;
 import org.opensearch.search.aggregations.metrics.Cardinality;
 import org.opensearch.search.aggregations.metrics.PercentilesConfig;
+import org.opensearch.search.aggregations.support.ValuesSourceAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.TopHits;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.search.sort.SortOrder;
@@ -126,6 +127,7 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
     public void testEachBucketHoldsWhatItsDocumentsGive() {
         Map<String, List<Supplier<AggregationBuilder>>> cases = together();
         cases.put("terms that lists the ones with no row", List.of(() -> range().subAggregation(AggregationBuilders.terms("tags").field("tag").minDocCount(0).size(20))));
+        cases.put("ranges a document is in by any of its values", List.of(InfinoAggregationUnderGroupsTests::numbers));
         cases.put("significant terms", List.of(() -> filters().subAggregation(AggregationBuilders.significantTerms("odd").field("tag"))));
         cases.forEach((name, under) -> {
             for (String field : List.of("few", "tag", "several")) {
@@ -144,6 +146,26 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
     /** A range's buckets are counted in one statement, however many it has. */
     public void testARangeIsOneStatement() {
         assertEquals(statements("few", List.of(() -> ranges(2))), statements("few", List.of(() -> ranges(20))));
+    }
+
+    /** Ranges of a field with several values count the same beside a metric that reads those values. */
+    public void testRangesOfSeveralValuesBesideTheirMetrics() {
+        AggregationBuilder all = AggregationBuilders.filter("all", QueryBuilders.matchAllQuery()).subAggregation(numbers());
+        Range alone = search(QueryBuilders.matchAllQuery(), numbers()).get("numbers");
+        SearchSourceBuilder source = new SearchSourceBuilder().size(0).query(QueryBuilders.matchAllQuery());
+        List.of(numbers(), AggregationBuilders.avg("avg").field("numbers"), all.subAggregation(AggregationBuilders.max("max").field("numbers"))).forEach(source::aggregation);
+        Aggregations beside = aggregations(source);
+        for (Aggregations found : List.of(beside, beside.<Filter>get("all").getAggregations())) {
+            assertEquals(counts(alone), counts(found.get("numbers")));
+        }
+    }
+
+    private static List<Long> counts(Range range) {
+        return range.getBuckets().stream().map(Range.Bucket::getDocCount).toList();
+    }
+
+    private static AggregationBuilder numbers() {
+        return AggregationBuilders.range("numbers").field("numbers").addUnboundedTo(10).addRange(5, 30).addUnboundedFrom(20);
     }
 
     private static AggregationBuilder ranges(int buckets) {
@@ -229,21 +251,73 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
         InfinoSqlStatements again = new InfinoSqlStatements();
         String[] shown = new String[2];
         withStatements(once, () -> shown[0] = shown(search(QueryBuilders.matchAllQuery(), level)));
+        withMaxBuckets(300, () -> withStatements(again, () -> shown[1] = shown(search(QueryBuilders.matchAllQuery(), level))));
+        assertEquals(shown[0], shown[1]);
+        assertTrue(once.sql.size() + " statements, then " + again.sql.size(), again.sql.size() > once.sql.size() && again.sql.size() < 60);
+    }
+
+    /** Runs {@code work} on a node that serves {@code most} buckets a search. */
+    private void withMaxBuckets(int most, Runnable work) {
         ThreadPool pool = new TestThreadPool(getTestName());
         ClusterService clusters = ClusterServiceUtils.createClusterService(
             pool,
             new DiscoveryNode("node", buildNewFakeTransportAddress(), Version.CURRENT),
-            new ClusterSettings(Settings.builder().put(MultiBucketConsumerService.MAX_BUCKET_SETTING.getKey(), 300).build(), ClusterSettings.BUILT_IN_CLUSTER_SETTINGS)
+            new ClusterSettings(Settings.builder().put(MultiBucketConsumerService.MAX_BUCKET_SETTING.getKey(), most).build(), ClusterSettings.BUILT_IN_CLUSTER_SETTINGS)
         );
         try {
             InfinoServices.bind(clusters, null);
-            withStatements(again, () -> shown[1] = shown(search(QueryBuilders.matchAllQuery(), level)));
-            assertEquals(shown[0], shown[1]);
-            assertTrue(once.sql.size() + " statements, then " + again.sql.size(), again.sql.size() > once.sql.size() && again.sql.size() < 60);
+            work.run();
         } finally {
             InfinoServices.bind(null, null);
             clusters.close();
             terminate(pool);
+        }
+    }
+
+    /** What is under the few buckets kept is right when the groups of the others alone pass the most a statement reads, whatever dates they are at. */
+    public void testBucketsKeptAmongManyOthers() {
+        String table = "under_groups_pairs";
+        int rows = 1_000;
+        int pairs = 10;
+        // Every row is a group of its own but the pairs; the dates run from 1500 to 2047.
+        String[] ids = IntStream.range(0, rows).mapToObj(Integer::toString).toArray(String[]::new);
+        String[] docs = IntStream.range(0, rows).mapToObj(i -> {
+            int each = i % (rows / pairs) == 1 ? i - 1 : i;
+            return "{\"each\":" + each + ",\"far\":" + (-14_831_769_600_000L + each * 200L * 86_400_000L) + ",\"i\":" + i + ",\"pair\":" + (i % (rows / pairs) < 2 ? i / (rows / pairs) : -1) + "}";
+        }).toArray(String[]::new);
+        InfinoNative.dropTable(table);
+        try {
+            InfinoNative.ensureTable(table, "{\"properties\":{\"each\":{\"type\":\"long\"},\"far\":{\"type\":\"date\"},\"i\":{\"type\":\"long\"},\"pair\":{\"type\":\"integer\"}}}");
+            assertEquals(rows, InfinoNative.indexBatch(table, ids, docs, rows).ok());
+            for (Supplier<ValuesSourceAggregationBuilder<?>> level : List.<Supplier<ValuesSourceAggregationBuilder<?>>>of(
+                () -> AggregationBuilders.histogram("level").field("each").interval(1).minDocCount(2),
+                () -> AggregationBuilders.dateHistogram("level").field("far").calendarInterval(DateHistogramInterval.DAY).minDocCount(2)
+            )) {
+                for (int pair = -1; pair < pairs; pair++) {
+                    int only = pair;
+                    // One pair, or every one, and all the rows that are in none.
+                    QueryBuilder held = only < 0 ? QueryBuilders.existsQuery("pair") : QueryBuilders.termsQuery("pair", List.of(-1, only));
+                    Supplier<SearchSourceBuilder> source = () -> new SearchSourceBuilder().size(0).query(QueryBuilders.matchAllQuery()).aggregation(
+                        level.get().subAggregation(
+                            AggregationBuilders.filter("held", held)
+                                .subAggregation(AggregationBuilders.range("range").field("i").addUnboundedTo(rows).addUnboundedFrom(0))
+                                .subAggregation(AggregationBuilders.topHits("top").size(2).sort("i", SortOrder.DESC))
+                                .subAggregation(AggregationBuilders.percentiles("p").field("i").percentilesConfig(new PercentilesConfig.Hdr()))
+                        )
+                    );
+                    Aggregations found = search(List.of(table), source.get());
+                    int full = 0;
+                    for (MultiBucketsAggregation.Bucket bucket : found.<MultiBucketsAggregation>get("level").getBuckets()) {
+                        Filter of = ((Aggregations) bucket.getAggregations()).get("held");
+                        assertEquals(List.of(of.getDocCount(), of.getDocCount()), counts(of.getAggregations().get("range")));
+                        full += of.getDocCount() == 2 ? 1 : 0;
+                    }
+                    assertEquals(only < 0 ? pairs : 1, full);
+                    withMaxBuckets(100, () -> assertEquals("pair " + only, shown(found), shown(search(List.of(table), source.get()))));
+                }
+            }
+        } finally {
+            InfinoNative.dropTable(table);
         }
     }
 
