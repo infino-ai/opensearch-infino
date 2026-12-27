@@ -120,6 +120,8 @@ import org.opensearch.search.sort.SortOrder;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.ZoneId;
@@ -8591,14 +8593,16 @@ public class InfinoAggregationProcessor {
         if (value >= Integer.MIN_VALUE && value <= Integer.MAX_VALUE) {
             return (int) value;
         }
-        if (value >= Long.MIN_VALUE && value < LONG_PAST_MAX) {
+        if (Math.abs(value) <= MAX_EXACT_DOUBLE) {
             return (long) value;
         }
-        return null;
+        // The engine writes the fewest digits that tell a double from others, which past 2^53 are not its exact value.
+        BigInteger digits = new BigDecimal(Double.toString(value)).toBigInteger();
+        return digits.bitLength() < Long.SIZE ? digits.longValue() : null;
     }
 
-    /** 2^63, the first double past every long. */
-    private static final double LONG_PAST_MAX = 0x1p63;
+    /** 2^53: every whole double up to it is written digit for digit. */
+    private static final double MAX_EXACT_DOUBLE = 0x1p53;
 
     /** {@code value} as the JSON row of a statement types an integer: an Integer where one holds it, else a Long. */
     static Object jsonInteger(long value) {
@@ -11140,9 +11144,9 @@ public class InfinoAggregationProcessor {
             return key.toString();
         }
         if (key instanceof Number n) {
-            double d = n.doubleValue();
-            // A whole double in a long's range prints as that long does, so the two meet.
-            return d == Math.rint(d) && d >= -0x1p63 && d < 0x1p63 ? Long.toString((long) d) : Double.toString(d);
+            // As a statement's row gives it, so a key worked out here and one read meet; both zeros are one key.
+            Object read = jsonNumber(n.doubleValue() + 0.0);
+            return read == null ? n.toString() : read.toString();
         }
         return key.toString();
     }

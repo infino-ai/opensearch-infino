@@ -70,6 +70,8 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
     private static final long START = 1_700_000_040_000L;
     private static final int FEW = 5;
     private static final int MANY = 200;
+    /** Longs in order, each apart from the double nearest to it. */
+    private static final List<Long> HUGE = List.of(-3_356_064_425_258_417_221L, 3_356_064_425_258_417_221L, 4_060_817_394_486_017_793L, 6_300_002_266_959_933_145L);
 
     @Override
     public void setUp() throws Exception {
@@ -78,13 +80,13 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
         InfinoNative.dropTable(TABLE);
         InfinoNative.ensureTable(TABLE, "{\"properties\":{\"few\":{\"type\":\"integer\"},\"many\":{\"type\":\"integer\"},\"n\":{\"type\":\"long\"},"
             + "\"tag\":{\"type\":\"keyword\"},\"several\":{\"type\":\"keyword\"},\"message\":{\"type\":\"text\"},\"at\":{\"type\":\"date\"},"
-            + "\"numbers\":{\"type\":\"long\"},\"same\":{\"type\":\"keyword\"},\"zero\":{\"type\":\"double\"},\"span\":{\"type\":\"integer_range\"}}}");
+            + "\"numbers\":{\"type\":\"long\"},\"same\":{\"type\":\"keyword\"},\"zero\":{\"type\":\"double\"},\"huge\":{\"type\":\"long\"},\"span\":{\"type\":\"integer_range\"}}}");
         String[] ids = IntStream.range(0, ROWS).mapToObj(Integer::toString).toArray(String[]::new);
         String[] docs = IntStream.range(0, ROWS).mapToObj(i -> "{\"few\":" + i % FEW + ",\"many\":" + i % MANY + ",\"n\":" + i * 7 % 101
             + (i % 11 == 0 ? "" : ",\"tag\":\"t" + i % 13 + "\"") + ",\"several\":[\"s" + i % 3 + "\",\"s" + i % 7 + "\"],\"message\":\"" + (i % 17 == 0 ? "rare word" : "word")
             + "\",\"at\":" + (START + i * 60_000L) + ",\"numbers\":[" + i % 9 + "," + i % 31 + "],\"same\":\"same\""
             + ",\"only list\":[\"o" + i % 2 + "\",\"o" + i % 5 + "\"],\"zero\":" + (i % 3 == 0 ? "-0.0" : i % 3 == 1 ? "0.0" : "1.5")
-            + ",\"span\":{\"gte\":" + i % 20 + ",\"lte\":" + (i % 20 + i % 7) + "}}").toArray(String[]::new);
+            + ",\"huge\":" + HUGE.get(i / 3 % HUGE.size()) + ",\"span\":{\"gte\":" + i % 20 + ",\"lte\":" + (i % 20 + i % 7) + "}}").toArray(String[]::new);
         assertEquals(ROWS, InfinoNative.indexBatch(TABLE, ids, docs, ROWS).ok());
     }
 
@@ -135,6 +137,7 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
         cases.put("terms that lists the ones with no row", List.of(() -> range().subAggregation(AggregationBuilders.terms("tags").field("tag").minDocCount(0).size(20))));
         cases.put("ranges a document is in by any of its values", List.of(InfinoAggregationUnderGroupsTests::numbers));
         cases.put("significant terms", List.of(() -> filters().subAggregation(AggregationBuilders.significantTerms("odd").field("tag"))));
+        cases.put("a text filter", List.of(() -> AggregationBuilders.filter("rare", QueryBuilders.matchQuery("message", "rare"))));
         cases.put("conditions on a field that is only a list", List.of(
             () -> AggregationBuilders.filter("one", QueryBuilders.termQuery("only list", "o1")).subAggregation(AggregationBuilders.terms("tags").field("tag")),
             () -> AggregationBuilders.filter("not", QueryBuilders.boolQuery().mustNot(QueryBuilders.termsQuery("only list", "o1", "o3"))).subAggregation(AggregationBuilders.topHits("top").size(2).sort("at", SortOrder.DESC))
@@ -190,6 +193,28 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
             odd.getBuckets().forEach(bucket -> assertEquals(3, bucket.getSupersetDf()));
         } finally {
             InfinoNative.dropTable(table);
+        }
+    }
+
+    /** A histogram's buckets of longs a double cannot tell apart hold their documents, whichever side works their keys out. */
+    public void testBucketsOfLongsPastWhatADoubleHolds() {
+        List<Supplier<AggregationBuilder>> under = List.of(
+            () -> AggregationBuilders.filter("low", QueryBuilders.rangeQuery("n").lt(50)).subAggregation(AggregationBuilders.terms("few").field("few")),
+            () -> AggregationBuilders.terms("tags").field("tag").size(20),
+            () -> AggregationBuilders.topHits("top").size(2).sort("at", SortOrder.DESC)
+        );
+        for (double interval : new double[] { 1, 7, 10, 1000 }) {
+            for (QueryBuilder query : List.of(QueryBuilders.matchAllQuery(), QueryBuilders.rangeQuery("many").lt(12))) {
+                for (Supplier<AggregationBuilder> read : under) {
+                    MultiBucketsAggregation level = search(query, with(AggregationBuilders.histogram("level").field("huge").interval(interval).minDocCount(1), List.of(read))).get("level");
+                    assertEquals(HUGE.size(), level.getBuckets().size());
+                    for (int i = 0; i < HUGE.size(); i++) {
+                        QueryBuilder own = QueryBuilders.boolQuery().filter(query).filter(QueryBuilders.termQuery("huge", HUGE.get(i)));
+                        SearchSourceBuilder alone = new SearchSourceBuilder().size(0).query(own).aggregation(read.get());
+                        assertEquals(interval + " " + HUGE.get(i), shown(aggregations(alone)), shown((Aggregations) level.getBuckets().get(i).getAggregations()));
+                    }
+                }
+            }
         }
     }
 
