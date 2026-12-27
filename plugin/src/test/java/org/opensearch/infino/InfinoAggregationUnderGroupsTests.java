@@ -80,12 +80,12 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
         InfinoNative.dropTable(TABLE);
         InfinoNative.ensureTable(TABLE, "{\"properties\":{\"few\":{\"type\":\"integer\"},\"many\":{\"type\":\"integer\"},\"n\":{\"type\":\"long\"},"
             + "\"tag\":{\"type\":\"keyword\"},\"several\":{\"type\":\"keyword\"},\"message\":{\"type\":\"text\"},\"at\":{\"type\":\"date\"},"
-            + "\"numbers\":{\"type\":\"long\"},\"same\":{\"type\":\"keyword\"},\"zero\":{\"type\":\"double\"},\"huge\":{\"type\":\"long\"},\"span\":{\"type\":\"integer_range\"}}}");
+            + "\"numbers\":{\"type\":\"long\"},\"host\":{\"properties\":{\"Name\":{\"type\":\"keyword\"}}},\"same\":{\"type\":\"keyword\"},\"zero\":{\"type\":\"double\"},\"huge\":{\"type\":\"long\"},\"span\":{\"type\":\"integer_range\"}}}");
         String[] ids = IntStream.range(0, ROWS).mapToObj(Integer::toString).toArray(String[]::new);
         String[] docs = IntStream.range(0, ROWS).mapToObj(i -> "{\"few\":" + i % FEW + ",\"many\":" + i % MANY + ",\"n\":" + i * 7 % 101
             + (i % 11 == 0 ? "" : ",\"tag\":\"t" + i % 13 + "\"") + ",\"several\":[\"s" + i % 3 + "\",\"s" + i % 7 + "\"],\"message\":\"" + (i % 17 == 0 ? "rare word" : "word")
             + "\",\"at\":" + (START + i * 60_000L) + ",\"numbers\":[" + i % 9 + "," + i % 31 + "],\"same\":\"same\""
-            + ",\"only list\":[\"o" + i % 2 + "\",\"o" + i % 5 + "\"],\"zero\":" + (i % 3 == 0 ? "-0.0" : i % 3 == 1 ? "0.0" : "1.5")
+            + ",\"host\":{\"Name\":\"h" + i % 4 + "\"},\"only list\":[\"o" + i % 2 + "\",\"o" + i % 5 + "\"],\"zero\":" + (i % 3 == 0 ? "-0.0" : i % 3 == 1 ? "0.0" : "1.5")
             + ",\"huge\":" + HUGE.get(i / 3 % HUGE.size()) + ",\"span\":{\"gte\":" + i % 20 + ",\"lte\":" + (i % 20 + i % 7) + "}}").toArray(String[]::new);
         assertEquals(ROWS, InfinoNative.indexBatch(TABLE, ids, docs, ROWS).ok());
     }
@@ -143,7 +143,7 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
             () -> AggregationBuilders.filter("not", QueryBuilders.boolQuery().mustNot(QueryBuilders.termsQuery("only list", "o1", "o3"))).subAggregation(AggregationBuilders.topHits("top").size(2).sort("at", SortOrder.DESC))
         ));
         cases.forEach((name, under) -> {
-            for (String field : List.of("few", "tag", "several", "only list", "zero")) {
+            for (String field : List.of("few", "tag", "host.Name", "several", "only list", "zero")) {
                 AggregationBuilder level = AggregationBuilders.terms("level").field(field).size(20);
                 MultiBucketsAggregation buckets = search(QueryBuilders.matchAllQuery(), with(level, under)).get("level");
                 assertFalse(buckets.getBuckets().isEmpty());
