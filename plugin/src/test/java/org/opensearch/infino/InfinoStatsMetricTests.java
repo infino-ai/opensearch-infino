@@ -31,6 +31,7 @@ import org.opensearch.search.aggregations.metrics.PercentilesConfig;
 import org.opensearch.search.aggregations.metrics.Stats;
 import org.opensearch.search.aggregations.metrics.Sum;
 import org.opensearch.search.aggregations.metrics.ValueCount;
+import org.opensearch.search.aggregations.support.ValueType;
 import org.opensearch.search.aggregations.support.ValuesSourceAggregationBuilder;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.test.OpenSearchTestCase;
@@ -59,7 +60,7 @@ public class InfinoStatsMetricTests extends OpenSearchTestCase {
     /** A second table of the same mapping, read with {@link #TABLE} as one. */
     private static final String OTHER = "stats_metric_other";
     /** g a keyword to group by, l a long and d a double to read, h a long to histogram, t a date, n a long some documents give several values. */
-    private static final String MAPPING = "{\"properties\":{\"g\":{\"type\":\"keyword\"},\"l\":{\"type\":\"long\"},\"d\":{\"type\":\"double\"},"
+    private static final String MAPPING = "{\"properties\":{\"year\":{\"type\":\"date\",\"format\":\"yyyy||epoch_millis\"},\"g\":{\"type\":\"keyword\"},\"l\":{\"type\":\"long\"},\"d\":{\"type\":\"double\"},"
         + "\"h\":{\"type\":\"long\"},\"t\":{\"type\":\"date\"},\"n\":{\"type\":\"long\"}}}";
     /** Documents the random comparison writes, at most. */
     private static final int MAX_DOCS = 60;
@@ -124,7 +125,7 @@ public class InfinoStatsMetricTests extends OpenSearchTestCase {
 
     /** A date prints in its field's format or the request's, in the request's zone; a number only in the request's. */
     public void testAValuePrintsInItsFormat() {
-        index(TABLE, List.of("{\"t\":1700000000810,\"l\":7,\"n\":[1,3]}", "{\"t\":1700000600000,\"l\":8}"));
+        index(TABLE, List.of("{\"t\":1700000000810,\"l\":7,\"n\":[1,3]}", "{\"t\":1700000600000,\"l\":8,\"year\":1700000600000}"));
         index(OTHER, List.of("{\"t\":1690000000000,\"l\":2}"));
         ZoneId tokyo = ZoneId.of("Asia/Tokyo");
         PercentilesConfig hdr = new PercentilesConfig.Hdr();
@@ -135,6 +136,15 @@ public class InfinoStatsMetricTests extends OpenSearchTestCase {
         Script same = new Script("doc['t'].value.toInstant().toEpochMilli()");
         cases.put(AggregationBuilders.max("m").field("t").script(same), "\"value_as_string\":\"2023-11-14T22:23:20.000Z\"");
         cases.put(AggregationBuilders.max("m").field("t").script(same).format("yyyy-MM-dd"), "\"value_as_string\":\"2023-11-14\"");
+        cases.put(AggregationBuilders.max("m").field("year").script(new Script("_value")), "\"value_as_string\":\"2023\"");
+        Script number = new Script("doc['l'].value");
+        cases.put(AggregationBuilders.max("m").script(number).userValueTypeHint(ValueType.DATE), "\"value_as_string\":\"1970-01-01T00:00:00.008Z\"");
+        cases.put(AggregationBuilders.stats("m").script(number).userValueTypeHint(ValueType.DATE).format("yyyy-MM"), "\"max_as_string\":\"1970-01\"");
+        cases.put(AggregationBuilders.max("m").script(number).userValueTypeHint(ValueType.LONG).format("0.0"), "\"value_as_string\":\"8.0\"");
+        cases.put(AggregationBuilders.max("m").script(number).userValueTypeHint(ValueType.BOOLEAN).format("0.0"), "\"value_as_string\":\"true\"");
+        cases.put(AggregationBuilders.max("m").field("nope").missing("2001-02-03").userValueTypeHint(ValueType.DATE), "\"value_as_string\":\"2001-02-03T00:00:00.000Z\"");
+        cases.put(AggregationBuilders.max("m").field("nope").missing(1).userValueTypeHint(ValueType.BOOLEAN), "\"value_as_string\":\"true\"");
+        cases.put(AggregationBuilders.range("m").field("nope").missing("5").userValueTypeHint(ValueType.DATE).addUnboundedFrom(4), "\"doc_count\":3");
         cases.put(AggregationBuilders.percentiles("m").field("t").percentiles(100).format("yyyy-MM"), "\"100.0_as_string\":\"2023-11\"");
         cases.put(AggregationBuilders.percentiles("m").field("t").percentiles(100).percentilesConfig(hdr).format("yyyy-MM"), "\"100.0_as_string\":\"2023-11\"");
         cases.put(AggregationBuilders.sum("m").field("l").format("0.00"), "\"value_as_string\":\"17.00\"");

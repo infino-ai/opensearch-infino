@@ -2392,7 +2392,7 @@ public class InfinoAggregationProcessor {
             return ms == null ? null : "arrow_cast(" + ms + ", " + UTC_MILLIS + ")";
         }
 
-        /** The type an aggregation reads an unmapped field as: what its values would have been. */
+        /** The type an aggregation reads an unmapped field as: what its values would have been, or what the request says they are. */
         static SqlType unmappedType(AggregationBuilder b) {
             if (b instanceof DateHistogramAggregationBuilder || b instanceof DateRangeAggregationBuilder) {
                 return SqlType.DATE;
@@ -2400,7 +2400,9 @@ public class InfinoAggregationProcessor {
             if (b instanceof TermsAggregationBuilder || b instanceof SignificantTermsAggregationBuilder) {
                 return SqlType.STRING;
             }
-            return SqlType.FLOAT;
+            // A range's bounds are numbers, whatever the request says its field holds.
+            boolean date = b instanceof ValuesSourceAggregationBuilder<?> v && !(b instanceof RangeAggregationBuilder) && v.userValueTypeHint() == ValueType.DATE;
+            return date ? SqlType.DATE : SqlType.FLOAT;
         }
     }
 
@@ -3886,18 +3888,19 @@ public class InfinoAggregationProcessor {
          * The format the values {@code b} reads print in, as stock picks it
          * from what they are read from. A date field's, with or without a
          * value script, is the field's format (or the request's), in the
-         * request's zone or UTC. A number field's, or a script's with no field
-         * (stock reads a script's values as numbers, a date's as its epoch
+         * request's zone or UTC. A script's with no field are what the
+         * request says they are. A number field's, or any other script's
+         * (stock reads its values as numbers, a date's as its epoch
          * milliseconds), prints only in a format the request gives.
          */
         static DocValueFormat valueFormat(ValuesSourceAggregationBuilder<?> b, Source c, Map<String, Column> cols, String table) {
-            Source field = c;
-            if (b.script() != null) {
-                Column column = b.field() == null ? null : InfinoSearch.columnFor(cols, b.field());
-                field = column == null ? null : Source.of(column, cols, table);
+            Column column = b.field() == null ? null : InfinoSearch.columnFor(cols, b.field());
+            Source field = b.script() == null ? c : column == null ? null : Source.of(column, cols, table);
+            if (column == null && b.userValueTypeHint() == ValueType.BOOLEAN) {
+                return DocValueFormat.BOOLEAN;
             }
-            if (field != null && field.isTimestamp()) {
-                return dateFormat(b.format(), field, b.timeZone() == null ? ZoneOffset.UTC : b.timeZone());
+            if (field == null ? b.userValueTypeHint() == ValueType.DATE : field.isTimestamp()) {
+                return dateFormat(b.format(), field == null ? c : field, b.timeZone() == null ? ZoneOffset.UTC : b.timeZone());
             }
             return b.format() == null ? DocValueFormat.RAW : new DocValueFormat.Decimal(b.format());
         }
