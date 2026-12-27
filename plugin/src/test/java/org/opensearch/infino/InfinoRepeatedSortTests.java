@@ -134,6 +134,21 @@ public class InfinoRepeatedSortTests extends OpenSearchTestCase {
         );
     }
 
+    /** Document d has no copied value: its sort uses the stand-in, and its doc values stay empty. */
+    public void testTopHitsKeepAStandInOutOfTheCopyTarget() {
+        assertEquals(List.of(), InfinoNative.indexBatch(TABLE, new String[] { "d" }, new String[] { "{\"n\":4}" }, 1).failed());
+        FieldSortBuilder sort = by("to", SortOrder.DESC).missing(9);
+        TopHits top = search(
+            new SearchSourceBuilder().size(0).aggregation(AggregationBuilders.topHits("top").sort(sort).size(4).docValueField("to"))
+        ).getAggregations().get("top");
+        assertEquals(
+            List.of("d[9]none", "c[3][3]", "a[2][2]", "b[1][1]"),
+            Arrays.stream(top.getHits().getHits())
+                .map(h -> h.getId() + Arrays.toString(h.getSortValues()) + (h.field("to") == null ? "none" : h.field("to").getValues()))
+                .toList()
+        );
+    }
+
     public void testAPageResumesPastADateWithAStandInInItsFieldsFormat() {
         SearchSourceBuilder source = sorted(by("d", SortOrder.ASC).missing(1893456000000L));
         assertEquals(List.of("a", "c"), ids(source.searchAfter(new Object[] { "2020/01/01 00:00" })));

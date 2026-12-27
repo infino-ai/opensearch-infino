@@ -3391,7 +3391,7 @@ public class InfinoAggregationProcessor {
                 out.add(InfinoQueryTranslator.ignoredPaths());
             }
             for (String c : InfinoSearch.targetColumns(copies.docValues(), cols)) {
-                // A sort selected under a column's name is the column itself.
+                // A sort selected under a column's name is the plain column: one with a stand-in has a name of its own.
                 if (sorts.stream().noneMatch(s -> s.name().equals(c))) {
                     out.add(quoteIdent(c));
                 }
