@@ -1606,10 +1606,10 @@ public class InfinoAggregationProcessor {
     /**
      * {@code from} with each document's figures over the values of every
      * field of {@code fields} joined in (their count, a keyword's distinct
-     * ones; for numbers and dates their least and greatest; for numbers their
-     * sum), named by {@link Values#figure}: what a metric over such a field
-     * reads, each document once wherever it is counted, as stock reads a
-     * multi-valued field's values per document.
+     * ones; for numbers and dates their least, greatest and sum), named by
+     * {@link Values#figure}: what a metric over such a field reads, each
+     * document once wherever it is counted, as stock reads a multi-valued
+     * field's values per document.
      */
     static String perDocument(String from, Collection<Source> fields) {
         List<String> key = documentKey(from);
@@ -1628,10 +1628,8 @@ public class InfinoAggregationProcessor {
             // Each figure's name and how it is computed over the document's values.
             Map<String, String> figures = new LinkedHashMap<>();
             figures.put(FIGURE_COUNT, (s.isString() ? "COUNT(DISTINCT " : "COUNT(") + FIGURE_VALUE + ")");
-            if (s.isNumeric()) {
-                figures.put(FIGURE_SUM, "SUM(" + FIGURE_VALUE + ")");
-            }
             if (s.isNumeric() || s.isTimestamp()) {
+                figures.put(FIGURE_SUM, "SUM(" + Metric.summand(s, FIGURE_VALUE) + ")");
                 figures.put(FIGURE_MIN, "MIN(" + FIGURE_VALUE + ")");
                 figures.put(FIGURE_MAX, "MAX(" + FIGURE_VALUE + ")");
             }
@@ -2690,9 +2688,11 @@ public class InfinoAggregationProcessor {
         /** For a filter: its own condition when {@link #withHits} joins it in, else null. */
         final String joined;
         final List<Metric> inner;
+        /** How its values print as text: in the request's format, or a date in its field's; plain numbers have no text of their own. */
+        final DocValueFormat format;
 
-        private Metric(AggregationBuilder b, Source source, String alias, MetricKind kind, double[] percents, boolean keyed, double compression) {
-            this(b, source, alias, kind, percents, keyed, compression, TDIGEST, null, null, List.of());
+        private Metric(AggregationBuilder b, Source source, String alias, MetricKind kind, DocValueFormat format) {
+            this(b, source, alias, kind, null, false, 0, TDIGEST, null, null, List.of(), format);
         }
 
         private Metric(
@@ -2706,7 +2706,8 @@ public class InfinoAggregationProcessor {
             int digits,
             String predicate,
             String joined,
-            List<Metric> inner
+            List<Metric> inner,
+            DocValueFormat format
         ) {
             super(b);
             this.source = source;
@@ -2719,6 +2720,7 @@ public class InfinoAggregationProcessor {
             this.predicate = predicate;
             this.joined = joined;
             this.inner = inner;
+            this.format = format;
         }
 
         /** Whether {@code b} is a filter served as a metric: every aggregation under it a metric, or such a filter. */
@@ -2762,7 +2764,7 @@ public class InfinoAggregationProcessor {
                         : of(sub, cols, table, subAlias, holds, now)
                 );
             }
-            return new Metric(f, null, alias, MetricKind.FILTER, null, false, 0, TDIGEST, holds, joined ? condition : null, inner);
+            return new Metric(f, null, alias, MetricKind.FILTER, null, false, 0, TDIGEST, holds, joined ? condition : null, inner, DocValueFormat.RAW);
         }
 
         /**
@@ -2807,7 +2809,9 @@ public class InfinoAggregationProcessor {
          * script's clock reads {@code now}.
          */
         static Metric of(AggregationBuilder b, Map<String, Column> cols, String table, String alias, String where, long now) {
-            Source source = sourceOf((ValuesSourceAggregationBuilder<?>) b, cols, table, now);
+            ValuesSourceAggregationBuilder<?> values = (ValuesSourceAggregationBuilder<?>) b;
+            Source source = sourceOf(values, cols, table, now);
+            DocValueFormat format = Grouped.valueFormat(values, source, cols, table);
             if (source.masked()) {
                 throw masked(b, source); // a count, sum or bound would read the values themselves
             }
@@ -2833,36 +2837,33 @@ public class InfinoAggregationProcessor {
             }
             boolean numeric = c.isNumeric() || c.isTimestamp();
             if (b instanceof ValueCountAggregationBuilder) {
-                return new Metric(b, c, alias, MetricKind.VALUE_COUNT, null, false, 0);
+                return new Metric(b, c, alias, MetricKind.VALUE_COUNT, format);
             }
             if (b instanceof CardinalityAggregationBuilder) {
-                return new Metric(b, c, alias, MetricKind.CARDINALITY, null, false, 0);
+                return new Metric(b, c, alias, MetricKind.CARDINALITY, format);
             }
             if (!numeric) {
                 throw new Unsupported("aggregation [" + b.getName() + "] needs a numeric or date value, " + c.label() + " is " + c.typeName());
             }
             if (b instanceof SumAggregationBuilder || b instanceof AvgAggregationBuilder || b instanceof StatsAggregationBuilder) {
-                if (c.isTimestamp()) {
-                    throw new Unsupported("aggregation [" + b.getName() + "] cannot sum a date field");
-                }
                 MetricKind kind = b instanceof SumAggregationBuilder ? MetricKind.SUM
                     : b instanceof AvgAggregationBuilder ? MetricKind.AVG
                     : MetricKind.STATS;
-                return new Metric(b, c, alias, kind, null, false, 0);
+                return new Metric(b, c, alias, kind, format);
             }
             if (b instanceof MinAggregationBuilder) {
-                return new Metric(b, c, alias, MetricKind.MIN, null, false, 0);
+                return new Metric(b, c, alias, MetricKind.MIN, format);
             }
             if (b instanceof MaxAggregationBuilder) {
-                return new Metric(b, c, alias, MetricKind.MAX, null, false, 0);
+                return new Metric(b, c, alias, MetricKind.MAX, format);
             }
             if (b instanceof PercentileRanksAggregationBuilder pr) {
                 PercentilesConfig config = pr.percentilesConfig();
-                double[] values = pr.values();
-                if (values == null || values.length == 0) {
+                double[] ranked = pr.values();
+                if (ranked == null || ranked.length == 0) {
                     throw new Unsupported("aggregation [" + b.getName() + "] names no values");
                 }
-                return new Metric(b, c, alias, MetricKind.PERCENTILE_RANKS, values, pr.keyed(), compressionOf(config), digitsOf(config), null, null, List.of());
+                return new Metric(b, c, alias, MetricKind.PERCENTILE_RANKS, ranked, pr.keyed(), compressionOf(config), digitsOf(config), null, null, List.of(), format);
             }
             PercentilesAggregationBuilder p = (PercentilesAggregationBuilder) b;
             PercentilesConfig config = p.percentilesConfig();
@@ -2870,7 +2871,7 @@ public class InfinoAggregationProcessor {
             if (percents == null || percents.length == 0) {
                 throw new Unsupported("aggregation [" + b.getName() + "] names no percents");
             }
-            return new Metric(b, c, alias, MetricKind.PERCENTILES, percents, p.keyed(), compressionOf(config), digitsOf(config), null, null, List.of());
+            return new Metric(b, c, alias, MetricKind.PERCENTILES, percents, p.keyed(), compressionOf(config), digitsOf(config), null, null, List.of(), format);
         }
 
         /** A t-digest's compression, as the request names it or OpenSearch's default. */
@@ -2888,13 +2889,27 @@ public class InfinoAggregationProcessor {
             return digits != TDIGEST;
         }
 
-        /** The value an HDR metric records, as a double: a date as its epoch milliseconds, as stock reads a date's values. */
-        String hdrValue() {
-            return hdrValue(source.expr());
+        /** The metric's value as a double: a date as its epoch milliseconds, as stock reads a date's values. */
+        String doubleValue() {
+            return doubleValue(source.expr());
         }
 
-        /** {@link #hdrValue()} of the value {@code at}, one of the source's. */
-        String hdrValue(String at) {
+        /**
+         * What a sum of {@code s} adds for its value {@code at}. A date's epoch
+         * milliseconds are a decimal: their sums can pass a long's range, and
+         * soon pass what a double holds exactly.
+         */
+        static String summand(Source s, String at) {
+            return s.isTimestamp() ? "CAST(" + Grouped.histNumber(s, at) + " AS DECIMAL(20, 0))" : at;
+        }
+
+        /** The sum of {@code of}, each a {@link #summand} or a document's sum of them. */
+        private String sum(String of) {
+            return source.isTimestamp() ? "CAST(SUM(" + of + ") AS DOUBLE)" : "SUM(" + of + ")";
+        }
+
+        /** {@link #doubleValue()} of the value {@code at}, one of the source's. */
+        String doubleValue(String at) {
             return "CAST(" + Grouped.histNumber(source, "(" + at + ")") + " AS DOUBLE)";
         }
 
@@ -2928,7 +2943,7 @@ public class InfinoAggregationProcessor {
 
         /** {@link #hdrBucket()} of the value {@code at}, one of the source's. */
         String hdrBucket(String at) {
-            String v = hdrValue(at);
+            String v = doubleValue(at);
             String width = "power(CAST(2 AS DOUBLE), GREATEST(floor(log2(" + v + ")) - " + hdrBits() + ", " + MIN_DOUBLE_EXPONENT + "))";
             return "CASE WHEN " + v + " > 0 THEN floor(" + v + " / " + width + ") * " + width + " ELSE " + v + " END";
         }
@@ -2970,18 +2985,19 @@ public class InfinoAggregationProcessor {
             if (source.multi()) {
                 return switch (kind) {
                     case VALUE_COUNT -> "SUM(" + figure(FIGURE_COUNT) + ") AS " + alias + "_c";
-                    case SUM -> "SUM(" + figure(FIGURE_SUM) + ") AS " + alias + "_s";
-                    case AVG -> "SUM(" + figure(FIGURE_SUM) + ") AS " + alias + "_s, SUM(" + figure(FIGURE_COUNT) + ") AS " + alias + "_c";
+                    case SUM -> sum(figure(FIGURE_SUM)) + " AS " + alias + "_s";
+                    case AVG -> sum(figure(FIGURE_SUM)) + " AS " + alias + "_s, SUM(" + figure(FIGURE_COUNT) + ") AS " + alias + "_c";
                     case MIN -> "MIN(" + figure(FIGURE_MIN) + ") AS " + alias + "_v";
                     case MAX -> "MAX(" + figure(FIGURE_MAX) + ") AS " + alias + "_v";
-                    case STATS -> "SUM(" + figure(FIGURE_SUM) + ") AS " + alias + "_s, SUM(" + figure(FIGURE_COUNT) + ") AS " + alias + "_c, MIN("
+                    case STATS -> sum(figure(FIGURE_SUM)) + " AS " + alias + "_s, SUM(" + figure(FIGURE_COUNT) + ") AS " + alias + "_c, MIN("
                         + figure(FIGURE_MIN) + ") AS " + alias + "_mn, MAX(" + figure(FIGURE_MAX) + ") AS " + alias + "_mx";
                     // Read by readValues, which counts the values again with the rest.
                     case PERCENTILES, PERCENTILE_RANKS -> "SUM(" + figure(FIGURE_COUNT) + ") AS " + alias + "_c";
                     default -> throw new IllegalStateException("a " + kind + " metric is not read from figures");
                 };
             }
-            String f = "(" + source.expr() + ")";
+            boolean digest = (kind == MetricKind.PERCENTILES || kind == MetricKind.PERCENTILE_RANKS) && !hdr();
+            String f = digest && source.isTimestamp() ? doubleValue() : "(" + source.expr() + ")";
             if (hdr()) {
                 // Its histogram is read on its own (see readHistograms); the bucket's statement counts its values.
                 return "COUNT(" + f + ") AS " + alias + "_c";
@@ -2989,12 +3005,12 @@ public class InfinoAggregationProcessor {
             return switch (kind) {
                 case FILTER -> throw new IllegalStateException("a filter's columns are its count's and its metrics'");
                 case VALUE_COUNT -> "COUNT(" + f + ") AS " + alias + "_c";
-                case SUM -> "SUM(" + f + ") AS " + alias + "_s";
-                case AVG -> "SUM(" + f + ") AS " + alias + "_s, COUNT(" + f + ") AS " + alias + "_c";
+                case SUM -> sum(summand(source, f)) + " AS " + alias + "_s";
+                case AVG -> sum(summand(source, f)) + " AS " + alias + "_s, COUNT(" + f + ") AS " + alias + "_c";
                 case MIN -> "MIN(" + f + ") AS " + alias + "_v";
                 case MAX -> "MAX(" + f + ") AS " + alias + "_v";
                 // An avg's columns and a min's and a max's, the bounds named apart as a percentiles' are.
-                case STATS -> "SUM(" + f + ") AS " + alias + "_s, COUNT(" + f + ") AS " + alias + "_c, MIN(" + f + ") AS " + alias + "_mn, MAX(" + f
+                case STATS -> sum(summand(source, f)) + " AS " + alias + "_s, COUNT(" + f + ") AS " + alias + "_c, MIN(" + f + ") AS " + alias + "_mn, MAX(" + f
                     + ") AS " + alias + "_mx";
                 case CARDINALITY -> "COUNT(DISTINCT " + f + ") AS " + alias + "_d";
                 case PERCENTILES -> {
@@ -3155,10 +3171,10 @@ public class InfinoAggregationProcessor {
             Map<String, Object> meta = metadataOf(builder);
             return switch (kind) {
                 case VALUE_COUNT -> new InternalValueCount(name, asLong(row.get(alias + "_c")), meta);
-                case SUM -> new InternalSum(name, asDouble(row.get(alias + "_s"), 0.0), DocValueFormat.RAW, meta);
-                case AVG -> new InternalAvg(name, asDouble(row.get(alias + "_s"), 0.0), asLong(row.get(alias + "_c")), DocValueFormat.RAW, meta);
-                case MIN -> new InternalMin(name, asDouble(row.get(alias + "_v"), Double.POSITIVE_INFINITY), DocValueFormat.RAW, meta);
-                case MAX -> new InternalMax(name, asDouble(row.get(alias + "_v"), Double.NEGATIVE_INFINITY), DocValueFormat.RAW, meta);
+                case SUM -> new InternalSum(name, asDouble(row.get(alias + "_s"), 0.0), format, meta);
+                case AVG -> new InternalAvg(name, asDouble(row.get(alias + "_s"), 0.0), asLong(row.get(alias + "_c")), format, meta);
+                case MIN -> new InternalMin(name, asDouble(row.get(alias + "_v"), Double.POSITIVE_INFINITY), format, meta);
+                case MAX -> new InternalMax(name, asDouble(row.get(alias + "_v"), Double.NEGATIVE_INFINITY), format, meta);
                 // A bucket with no values has a count and sum of 0 and stock's empty bounds, which read back as null.
                 case STATS -> new InternalStats(
                     name,
@@ -3166,15 +3182,15 @@ public class InfinoAggregationProcessor {
                     asDouble(row.get(alias + "_s"), 0.0),
                     asDouble(row.get(alias + "_mn"), Double.POSITIVE_INFINITY),
                     asDouble(row.get(alias + "_mx"), Double.NEGATIVE_INFINITY),
-                    DocValueFormat.RAW,
+                    format,
                     meta
                 );
                 case CARDINALITY -> InfinoAggregationWire.cardinality(name, meta, asLong(row.get(alias + "_d")));
                 case PERCENTILES -> hdr()
-                    ? new InternalHDRPercentiles(name, percents, histogramOf(row), keyed, DocValueFormat.RAW, meta)
+                    ? new InternalHDRPercentiles(name, percents, histogramOf(row), keyed, format, meta)
                     : percentiles(row);
                 case PERCENTILE_RANKS -> hdr()
-                    ? new InternalHDRPercentileRanks(name, percents, histogramOf(row), keyed, DocValueFormat.RAW, meta)
+                    ? new InternalHDRPercentileRanks(name, percents, histogramOf(row), keyed, format, meta)
                     : percentileRanks(row);
                 case FILTER -> {
                     List<InternalAggregation> subs = new ArrayList<>();
@@ -3201,7 +3217,7 @@ public class InfinoAggregationProcessor {
                 values[i] = asDouble(row.get(alias + "_p" + i), Double.NaN);
             }
             TDigestState state = digest(row, percents, values);
-            return new InternalTDigestPercentiles(builder.getName(), percents, state, keyed, DocValueFormat.RAW, metadataOf(builder));
+            return new InternalTDigestPercentiles(builder.getName(), percents, state, keyed, format, metadataOf(builder));
         }
 
         /**
@@ -3218,7 +3234,7 @@ public class InfinoAggregationProcessor {
                 ranks[i] = count == 0 ? 0.0 : 100.0 * asLong(row.get(alias + "_r" + i)) / count;
             }
             TDigestState state = digest(row, ranks, values);
-            return new InternalTDigestPercentileRanks(builder.getName(), values, state, keyed, DocValueFormat.RAW, metadataOf(builder));
+            return new InternalTDigestPercentileRanks(builder.getName(), values, state, keyed, format, metadataOf(builder));
         }
 
         /**
@@ -3829,7 +3845,7 @@ public class InfinoAggregationProcessor {
             // As a stock shard sends them: by key, ascending. The reduce fills the empty buckets
             // between the keys, then sorts every bucket by the requested order.
             String order = "{key} ASC";
-            HistKey hist = new HistKey(h.interval(), h.offset(), h.keyed(), histFormat(h, c, cols, table), h.minBound(), h.maxBound());
+            HistKey hist = new HistKey(h.interval(), h.offset(), h.keyed(), valueFormat(h, c, cols, table), h.minBound(), h.maxBound());
             return new Grouped(h, leaves, child, c, keyExpr, KeyKind.DOUBLE, false, Integer.MAX_VALUE, shardOfMany ? 0 : h.minDocCount(), order, null, hist, null, within);
         }
 
@@ -3867,23 +3883,23 @@ public class InfinoAggregationProcessor {
         }
 
         /**
-         * The format a histogram's keys print in, as stock picks it from what
-         * the values are read from. A date field's, with or without a value
-         * script, is the field's format (or the request's), in UTC. A number
-         * field's, or a script's with no field (stock reads a script's values
-         * as numbers, a date's as its epoch milliseconds), prints only in a
-         * format the request gives.
+         * The format the values {@code b} reads print in, as stock picks it
+         * from what they are read from. A date field's, with or without a
+         * value script, is the field's format (or the request's), in the
+         * request's zone or UTC. A number field's, or a script's with no field
+         * (stock reads a script's values as numbers, a date's as its epoch
+         * milliseconds), prints only in a format the request gives.
          */
-        static DocValueFormat histFormat(HistogramAggregationBuilder h, Source c, Map<String, Column> cols, String table) {
+        static DocValueFormat valueFormat(ValuesSourceAggregationBuilder<?> b, Source c, Map<String, Column> cols, String table) {
             Source field = c;
-            if (h.script() != null) {
-                Column column = h.field() == null ? null : InfinoSearch.columnFor(cols, h.field());
+            if (b.script() != null) {
+                Column column = b.field() == null ? null : InfinoSearch.columnFor(cols, b.field());
                 field = column == null ? null : Source.of(column, cols, table);
             }
             if (field != null && field.isTimestamp()) {
-                return dateFormat(h.format(), field, ZoneOffset.UTC);
+                return dateFormat(b.format(), field, b.timeZone() == null ? ZoneOffset.UTC : b.timeZone());
             }
-            return h.format() == null ? DocValueFormat.RAW : new DocValueFormat.Decimal(h.format());
+            return b.format() == null ? DocValueFormat.RAW : new DocValueFormat.Decimal(b.format());
         }
 
         /**
@@ -5774,7 +5790,7 @@ public class InfinoAggregationProcessor {
                 + sameDocument(DOCUMENT_VALUES, valueDocs, BUCKET_KEYS, docs);
             // The value as a double, a date's as its epoch milliseconds, as stock records it.
             String raw = DOCUMENT_VALUES + "." + VALUE;
-            String at = m.hdrValue(raw);
+            String at = m.doubleValue(raw);
             List<String> cols = new ArrayList<>(keys);
             if (m.hdr()) {
                 cols.add(m.hdrBucket(raw) + " AS k" + n);

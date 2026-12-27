@@ -27,13 +27,17 @@ import org.opensearch.search.aggregations.metrics.Avg;
 import org.opensearch.search.aggregations.metrics.Cardinality;
 import org.opensearch.search.aggregations.metrics.Max;
 import org.opensearch.search.aggregations.metrics.Min;
+import org.opensearch.search.aggregations.metrics.PercentilesConfig;
 import org.opensearch.search.aggregations.metrics.Stats;
 import org.opensearch.search.aggregations.metrics.Sum;
 import org.opensearch.search.aggregations.metrics.ValueCount;
+import org.opensearch.search.aggregations.support.ValuesSourceAggregationBuilder;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.test.OpenSearchTestCase;
 
+import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -116,6 +120,39 @@ public class InfinoStatsMetricTests extends OpenSearchTestCase {
         }
         InfinoSearch.Plan plan = InfinoSearch.plan(TABLE, source, System.currentTimeMillis());
         return new InfinoAggregationProcessor(new Index(TABLE, "_na_")).evaluate(List.of(agg), plan, null).aggregations().get(agg.getName());
+    }
+
+    /** A date prints in its field's format or the request's, in the request's zone; a number only in the request's. */
+    public void testAValuePrintsInItsFormat() {
+        index(TABLE, List.of("{\"t\":1700000000810,\"l\":7,\"n\":[1,3]}", "{\"t\":1700000600000,\"l\":8}"));
+        index(OTHER, List.of("{\"t\":1690000000000,\"l\":2}"));
+        ZoneId tokyo = ZoneId.of("Asia/Tokyo");
+        PercentilesConfig hdr = new PercentilesConfig.Hdr();
+        Map<ValuesSourceAggregationBuilder<?>, String> cases = new LinkedHashMap<>();
+        cases.put(AggregationBuilders.min("m").field("t"), "\"value_as_string\":\"2023-07-22T04:26:40.000Z\"");
+        cases.put(AggregationBuilders.max("m").field("t"), "\"value_as_string\":\"2023-11-14T22:23:20.000Z\"");
+        cases.put(AggregationBuilders.max("m").field("t").format("yyyy-MM-dd HH:mm").timeZone(tokyo), "\"value_as_string\":\"2023-11-15 07:23\"");
+        Script same = new Script("doc['t'].value.toInstant().toEpochMilli()");
+        cases.put(AggregationBuilders.max("m").field("t").script(same), "\"value_as_string\":\"2023-11-14T22:23:20.000Z\"");
+        cases.put(AggregationBuilders.max("m").field("t").script(same).format("yyyy-MM-dd"), "\"value_as_string\":\"2023-11-14\"");
+        cases.put(AggregationBuilders.percentiles("m").field("t").percentiles(100).format("yyyy-MM"), "\"100.0_as_string\":\"2023-11\"");
+        cases.put(AggregationBuilders.percentiles("m").field("t").percentiles(100).percentilesConfig(hdr).format("yyyy-MM"), "\"100.0_as_string\":\"2023-11\"");
+        cases.put(AggregationBuilders.sum("m").field("l").format("0.00"), "\"value_as_string\":\"17.00\"");
+        cases.put(AggregationBuilders.avg("m").field("n").format("0.0"), "\"value_as_string\":\"2.0\"");
+        cases.put(AggregationBuilders.stats("m").field("l").format("#.0"), "\"max_as_string\":\"8.0\"");
+        cases.put(AggregationBuilders.percentileRanks("m", new double[] { 8 }).field("l").format("0.0"), "\"8.0_as_string\":\"");
+        cases.forEach((metric, text) -> {
+            String shown = search(new SearchSourceBuilder().size(0).aggregation(metric), TABLE, OTHER).response().toString();
+            assertTrue(metric + " gives " + shown, shown.contains(text));
+        });
+        // Without a format a number has no text, nor has a date where no document gives one.
+        for (SearchSourceBuilder none : List.of(
+            new SearchSourceBuilder().size(0).aggregation(AggregationBuilders.max("m").field("l")),
+            new SearchSourceBuilder().size(0).query(QueryBuilders.termQuery("l", 99)).aggregation(AggregationBuilders.max("m").field("t"))
+        )) {
+            String shown = search(none, TABLE, OTHER).response().toString();
+            assertFalse(shown, shown.contains("as_string"));
+        }
     }
 
     /** The whole search over {@code tables}, each an index of its own, reduced and rendered as the response stock sends. */
@@ -289,14 +326,31 @@ public class InfinoStatsMetricTests extends OpenSearchTestCase {
         );
     }
 
-    /** A date's values are not summed, as an avg's or a sum's are not. */
-    public void testADateIsRefused() {
-        index(TABLE, List.of("{\"t\":\"2026-01-01T00:00:00Z\"}"));
-        InfinoAggregationProcessor.Unsupported e = expectThrows(
-            InfinoAggregationProcessor.Unsupported.class,
-            () -> run(AggregationBuilders.stats("s").field("t"))
-        );
-        assertEquals("[infino] aggregation [s] cannot sum a date field", e.getMessage());
+    /** Many dates of a group add up exactly: as doubles, their sum would lose milliseconds from about five thousand on. */
+    public void testManyDatesAddUpExactly() {
+        int rows = 20_000;
+        long at = 1_700_000_001_001L;
+        index(TABLE, Collections.nCopies(rows, "{\"g\":\"a\",\"t\":" + at + "}"));
+        index(OTHER, Collections.nCopies(rows, "{\"g\":\"a\",\"t\":[" + at + "," + at + "]}"));
+        for (String table : List.of(TABLE, OTHER)) {
+            AggregationBuilder groups = AggregationBuilders.terms("g").field("g").subAggregation(AggregationBuilders.stats("s").field("t"));
+            Terms found = search(new SearchSourceBuilder().size(0).aggregation(groups), table).response().getAggregations().get("g");
+            Stats stats = found.getBuckets().get(0).getAggregations().get("s");
+            assertEquals(at, stats.getAvg(), 0.0);
+            assertEquals((double) (at * stats.getCount()), stats.getSum(), 0.0);
+        }
+    }
+
+    /** A date is summed and averaged by its epoch milliseconds, each value of a document that gives several. */
+    public void testADateIsReadAsItsMilliseconds() {
+        long far = 5_000_000_000_000L;
+        index(TABLE, List.of("{\"t\":" + far + "}", "{\"t\":" + (far + 2) + "}", "{\"l\":1}"));
+        assertStats((Stats) run(AggregationBuilders.stats("s").field("t")), 2, far, far + 2, 2.0 * far + 2);
+        assertEquals(far + 1, ((Avg) run(AggregationBuilders.avg("a").field("t"))).getValue(), 0.0);
+        assertEquals(2.0 * far + 2, ((Sum) run(AggregationBuilders.sum("u").field("t"))).getValue(), 0.0);
+        index(OTHER, List.of("{\"t\":[1000,3000]}", "{\"t\":8000}", "{\"l\":1}"));
+        SearchSourceBuilder several = new SearchSourceBuilder().size(0).aggregation(AggregationBuilders.stats("s").field("t"));
+        assertStats(search(several, OTHER).response().getAggregations().get("s"), 3, 1000, 8000, 12_000);
     }
 
     /**
