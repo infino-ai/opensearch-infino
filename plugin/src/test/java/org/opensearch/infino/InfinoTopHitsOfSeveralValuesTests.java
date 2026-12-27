@@ -13,6 +13,7 @@ import org.opensearch.search.SearchModule;
 import org.opensearch.search.aggregations.AggregationBuilder;
 import org.opensearch.search.aggregations.AggregationBuilders;
 import org.opensearch.search.aggregations.Aggregations;
+import org.opensearch.search.aggregations.bucket.histogram.Histogram;
 import org.opensearch.search.aggregations.bucket.terms.Terms;
 import org.opensearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.TopHits;
@@ -24,8 +25,6 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.function.IntPredicate;
 import java.util.stream.IntStream;
-
-import static org.hamcrest.Matchers.containsString;
 
 /** Top hits under a field documents give several values: a document is a hit in the bucket of each of its values, once. */
 public class InfinoTopHitsOfSeveralValuesTests extends OpenSearchTestCase {
@@ -96,11 +95,17 @@ public class InfinoTopHitsOfSeveralValuesTests extends OpenSearchTestCase {
         }
     }
 
-    /** Two of a document's values may round to one bucket, where it would be a hit twice. */
-    public void testUnderRoundedValuesIsRefused() {
+    /** Two of a document's values may round to one bucket, which holds it once. */
+    public void testUnderRoundedValues() {
         AggregationBuilder rounded = AggregationBuilders.histogram("days").field("days").interval(5).minDocCount(1);
-        IllegalArgumentException refused = expectThrows(IllegalArgumentException.class, () -> search(rounded.subAggregation(terms("group").subAggregation(top()))));
-        assertThat(refused.getMessage(), containsString("top hits [top]"));
+        Histogram days = search(rounded.subAggregation(terms("group").subAggregation(top()))).get("days");
+        assertEquals(3, days.getBuckets().size());
+        for (Histogram.Bucket day : days.getBuckets()) {
+            int fives = ((Number) day.getKey()).intValue() / 5;
+            for (Terms.Bucket g : buckets(day.getAggregations(), "group", 2)) {
+                assertTop(g, row -> (row % 5 / 5 == fives || row % 11 / 5 == fives) && g.getKeyAsString().equals("g" + row % 2));
+            }
+        }
     }
 
     private static void assertTop(Terms.Bucket bucket, IntPredicate in) {

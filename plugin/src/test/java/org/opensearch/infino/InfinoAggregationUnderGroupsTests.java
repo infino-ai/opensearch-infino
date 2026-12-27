@@ -99,14 +99,14 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
         InfinoNative.ensureTable(TABLE, "{\"properties\":{\"few\":{\"type\":\"integer\"},\"many\":{\"type\":\"integer\"},\"n\":{\"type\":\"long\"},"
             + "\"tag\":{\"type\":\"keyword\"},\"several\":{\"type\":\"keyword\"},\"message\":{\"type\":\"text\"},\"at\":{\"type\":\"date\"},"
             + "\"numbers\":{\"type\":\"long\"},\"host\":{\"properties\":{\"Name\":{\"type\":\"keyword\"}}},\"same\":{\"type\":\"keyword\"},\"zero\":{\"type\":\"double\"},\"huge\":{\"type\":\"long\"},\"span\":{\"type\":\"integer_range\"},\"ips\":{\"type\":\"ip\"},\"ratio\":{\"type\":\"double\"},\"sometimes\":{\"type\":\"double\"},"
-            + "\"flag\":{\"type\":\"boolean\"},\"times\":{\"type\":\"date\"},\"sizes\":{\"type\":\"double\"},\"seldom\":{\"type\":\"date\"},\"number\":{\"type\":\"double\"},\"far\":{\"type\":\"date\"}}}");
+            + "\"flag\":{\"type\":\"boolean\"},\"times\":{\"type\":\"date\"},\"sizes\":{\"type\":\"double\"},\"zeros\":{\"type\":\"double\"},\"seldom\":{\"type\":\"date\"},\"number\":{\"type\":\"double\"},\"far\":{\"type\":\"date\"}}}");
         String[] ids = IntStream.range(0, ROWS).mapToObj(Integer::toString).toArray(String[]::new);
         String[] docs = IntStream.range(0, ROWS).mapToObj(i -> "{\"few\":" + i % FEW + ",\"many\":" + i % MANY + ",\"n\":" + i * 7 % 101
             + (i % 11 == 0 ? "" : ",\"tag\":\"t" + i % 13 + "\"") + ",\"several\":[\"s" + i % 3 + "\",\"s" + i % 7 + "\"],\"message\":\"" + (i % 17 == 0 ? "rare word" : "word")
             + "\",\"at\":" + (START + i * 60_000L) + ",\"numbers\":[" + i % 9 + "," + i % 31 + "],\"same\":\"same\""
             + ",\"host\":{\"Name\":\"h" + i % 4 + "\"},\"only list\":[\"o" + i % 2 + "\",\"o" + i % 5 + "\"],\"zero\":" + (i % 3 == 0 ? "-0.0" : i % 3 == 1 ? "0.0" : "1.5")
             + ",\"huge\":" + HUGE.get(i / 3 % HUGE.size()) + ",\"span\":{\"gte\":" + i % 20 + ",\"lte\":" + (i % 20 + i % 7) + "},\"ips\":[\"10.0.0." + i % 5 + "\",\"::" + (i % 3 + 1) + "\"],\"ratio\":" + i % 4 * 0.1 + (i % 3 == 0 ? "" : ",\"sometimes\":" + i % 40 + ",\"seldom\":" + (START + i * 60_000L))
-            + ",\"number\":" + i % 1500 * 0.5 + ",\"far\":" + (START + i % 1500 * 1000L) + ",\"flag\":" + (i % 3 == 0) + ",\"times\":[" + (START + i % 8 * 1000L) + "," + (START + i % 5 * 1000L) + "],\"sizes\":[" + i % 6 * 0.5 + "," + i % 5 * 0.25 + "]}").toArray(String[]::new);
+            + ",\"number\":" + i % 1500 * 0.5 + ",\"far\":" + (START + i % 1500 * 1000L) + ",\"flag\":" + (i % 3 == 0) + ",\"times\":[" + (START + i % 8 * 1000L) + "," + (START + i % 5 * 1000L) + "],\"sizes\":[" + i % 6 * 0.5 + "," + i % 5 * 0.25 + "],\"zeros\":[" + (i % 2 == 0 ? "-0.0" : "0.0") + ",12]}").toArray(String[]::new);
         assertEquals(ROWS, InfinoNative.indexBatch(TABLE, ids, docs, ROWS).ok());
     }
 
@@ -396,6 +396,7 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
         ));
         List<Supplier<CompositeValuesSourceBuilder<?>>> sources = List.of(
             () -> new TermsValuesSourceBuilder("many").field("many"),
+            () -> new TermsValuesSourceBuilder("ips").field("ips"),
             () -> new TermsValuesSourceBuilder("seldom").field("seldom").missingBucket(true),
             () -> new DateHistogramValuesSourceBuilder("minute").field("seldom").fixedInterval(DateHistogramInterval.MINUTE).missingBucket(true)
         );
@@ -631,6 +632,40 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
         return buckets.getBuckets().size();
     }
 
+    /** A document stands once in the bucket two of its values fall in, and among the top hits there and of a range inside. */
+    public void testTopHitsUnderIntervalsOfSeveralValues() {
+        Supplier<AggregationBuilder> top = () -> AggregationBuilders.topHits("top").from(1).size(2).sort("at", SortOrder.DESC);
+        AggregationBuilder level = AggregationBuilders.histogram("level").field("numbers").interval(10).minDocCount(1).subAggregation(top.get())
+            .subAggregation(AggregationBuilders.range("range").field("n").addUnboundedTo(50).addUnboundedFrom(50).subAggregation(top.get()));
+        InfinoSqlStatements statements = new InfinoSqlStatements();
+        MultiBucketsAggregation[] found = new MultiBucketsAggregation[1];
+        withStatements(statements, () -> found[0] = search(QueryBuilders.matchAllQuery(), level).get("level"));
+        assertTrue(statements.sql.size() + " statements", statements.sql.size() < 10);
+        assertEquals(4, found[0].getBuckets().size());
+        for (MultiBucketsAggregation.Bucket bucket : found[0].getBuckets()) {
+            int tens = ((Number) bucket.getKey()).intValue() / 10;
+            List<Integer> rows = IntStream.range(0, ROWS).map(i -> ROWS - 1 - i).filter(i -> i % 9 / 10 == tens || i % 31 / 10 == tens).boxed().toList();
+            assertEquals(rows.size(), bucket.getDocCount());
+            Aggregations under = (Aggregations) bucket.getAggregations();
+            assertEquals(second(rows, row -> true), ids(under.get("top")));
+            List<? extends Range.Bucket> ranges = ((Range) under.get("range")).getBuckets();
+            assertEquals(second(rows, row -> row * 7 % 101 < 50), ids(((Aggregations) ranges.get(0).getAggregations()).get("top")));
+            assertEquals(second(rows, row -> row * 7 % 101 >= 50), ids(((Aggregations) ranges.get(1).getAggregations()).get("top")));
+        }
+    }
+
+    /** An interval's bucket has one list of top hits whichever zero its values are. */
+    public void testTopHitsUnderAnIntervalOfBothZeros() {
+        AggregationBuilder level = AggregationBuilders.histogram("level").field("zeros").interval(10).subAggregation(AggregationBuilders.topHits("top").from(1).size(2).sort("at", SortOrder.DESC));
+        MultiBucketsAggregation found = search(QueryBuilders.matchAllQuery(), level).get("level");
+        List<String> all = second(IntStream.range(0, ROWS).map(i -> ROWS - 1 - i).boxed().toList(), row -> true);
+        assertEquals(List.of(all, all), found.getBuckets().stream().map(bucket -> ids(((Aggregations) bucket.getAggregations()).get("top"))).toList());
+    }
+
+    private static List<String> second(List<Integer> rows, IntPredicate kept) {
+        return rows.stream().filter(kept::test).skip(1).limit(2).map(String::valueOf).toList();
+    }
+
     private static List<String> ids(List<Integer> rows, IntPredicate kept) {
         return rows.stream().filter(kept::test).limit(2).map(String::valueOf).toList();
     }
@@ -643,13 +678,14 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
     public void testARefusalIsNotReadAgainByEachLevel() {
         List<Integer> statements = new ArrayList<>();
         for (int depth = 1; depth <= 5; depth++) {
-            AggregationBuilder inner = AggregationBuilders.histogram("rounded").field("numbers").interval(10).minDocCount(1).subAggregation(AggregationBuilders.topHits("top"));
+            AggregationBuilder inner = AggregationBuilders.dateHistogram("minutes").field("at").fixedInterval(DateHistogramInterval.minutes(1)).minDocCount(1);
             for (int i = 0; i < depth; i++) {
                 inner = AggregationBuilders.filter("f" + i, QueryBuilders.rangeQuery("n").gte(i)).subAggregation(AggregationBuilders.terms("t" + i).field("few").size(2).subAggregation(inner));
             }
             AggregationBuilder nested = inner;
             InfinoSqlStatements ran = new InfinoSqlStatements();
-            withStatements(ran, () -> expectThrows(RuntimeException.class, () -> search(QueryBuilders.matchAllQuery(), AggregationBuilders.terms("level").field("few").size(2).subAggregation(nested))));
+            AggregationBuilder level = AggregationBuilders.terms("level").field("few").size(2).subAggregation(nested);
+            withMaxBuckets(300, () -> withStatements(ran, () -> expectThrows(RuntimeException.class, () -> search(QueryBuilders.matchAllQuery(), level))));
             statements.add(ran.sql.size());
         }
         int each = statements.get(1) - statements.get(0);

@@ -11091,13 +11091,19 @@ public class InfinoAggregationProcessor {
             cols.add(InfinoQueryTranslator.OSID);
             cols.add(InfinoQueryTranslator.SOURCE);
             cols.addAll(th.rowColumns());
-            if (!keysAreValues(keyCols, th.order() + ", " + String.join(", ", cols), multi)) {
-                throw new Unsupported("top hits [" + th.name() + "] are not served under a level whose keys are not the values themselves of a field documents give several, nor sorted by that field");
+            UnaryOperator<String> ranked;
+            if (keysAreValues(keyCols, th.order() + ", " + String.join(", ", cols), multi)) {
+                ranked = in -> "SELECT t.*, " + String.join(", ", keyCols) + ", ROW_NUMBER() OVER (PARTITION BY " + String.join(", ", keyExprs) + " ORDER BY " + th.order() + ") AS hit_rank FROM "
+                    + aliased(multi.isEmpty() ? from : valuesRelation(from, multi, true), "t") + " WHERE (" + where + ")" + in;
+            } else {
+                // Two values of a document may share a bucket, which holds it once.
+                List<String> key = documentKey(from);
+                ranked = in -> "SELECT t.*, " + String.join(", ", aliases) + ", ROW_NUMBER() OVER (PARTITION BY " + String.join(", ", aliases) + " ORDER BY " + th.order() + ") AS hit_rank FROM ("
+                    + bucketDocuments(key, keyCols, valuesRelation(from, multi) + " " + VALUE_ROWS, "(" + where + ")" + in) + ") " + BUCKET_KEYS + " JOIN " + aliased(from, "t") + " ON "
+                    + sameDocument("t", key, BUCKET_KEYS, documentNames(key, BUCKET_DOC));
             }
-            String ranked = "SELECT " + String.join(", ", cols) + " FROM (SELECT t.*, " + String.join(", ", keyCols) + ", ROW_NUMBER() OVER (PARTITION BY "
-                + String.join(", ", keyExprs) + " ORDER BY " + th.order() + ") AS hit_rank FROM " + aliased(multi.isEmpty() ? from : valuesRelation(from, multi, true), "t") + " WHERE (" + where + ")";
             String first = ") WHERE hit_rank <= " + th.fetch() + " ORDER BY hit_rank";
-            for (Map<String, Object> row : rowsUnder(chain.subList(0, i + 1), kept, in -> ranked + in + first)) {
+            for (Map<String, Object> row : rowsUnder(chain.subList(0, i + 1), kept, in -> "SELECT " + String.join(", ", cols) + " FROM (" + ranked.apply(in) + first)) {
                 List<List<Map<String, Object>>> perSpec = out.computeIfAbsent(tupleKey(keysOf(row, i + 1)), k -> new ArrayList<>());
                 while (perSpec.size() < hits.size()) {
                     perSpec.add(new ArrayList<>());
