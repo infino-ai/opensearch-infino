@@ -5615,7 +5615,8 @@ public class InfinoAggregationProcessor {
                     return new CompositeSource(s.name(), c, keyExpr, KeyKind.IP, DocValueFormat.IP, desc, s.missingBucket(), missing, null);
                 }
                 KeyKind kind = Grouped.kindOf(c);
-                DocValueFormat format = kind == KeyKind.DATE
+                // As stock: a date's key is its epoch milliseconds unless the source names a format.
+                DocValueFormat format = kind == KeyKind.DATE && s.format() != null
                     ? Grouped.dateFormat(s.format(), c, ZoneOffset.UTC)
                     : kind == KeyKind.BOOL ? DocValueFormat.BOOLEAN : DocValueFormat.RAW;
                 return new CompositeSource(s.name(), c, "(" + c.expr() + ")", kind, format, desc, s.missingBucket(), missing, null);
