@@ -8136,7 +8136,7 @@ public class InfinoAggregationProcessor {
                 out.addAll(parent.getValue());
                 continue;
             }
-            sortTerms(order, level.keyKind(), groups);
+            sortTerms(order, level.keyKind(), "k0", groups);
             errors.merge(parent.getKey(), asLong(groups.get(level.size() - 1).get("doc_count")), Long::sum);
             Set<Object> past = new HashSet<>();
             for (Map<String, Object> group : groups.subList(level.size(), groups.size())) {
@@ -8235,7 +8235,7 @@ public class InfinoAggregationProcessor {
             for (Map<String, Object> group : groups) {
                 keyedTotal += asLong(group.get("doc_count"));
             }
-            sortTerms(order, keyKind, groups);
+            sortTerms(order, keyKind, "k0", groups);
             List<Object> parent = parents.get(entry.getKey());
             for (int r = 0; r < Math.min(size, groups.size()); r++) {
                 Map<String, Object> row = underParent(groups.get(r), parent);
@@ -8887,6 +8887,7 @@ public class InfinoAggregationProcessor {
         // Beside the condition, not in it: a level's own cut repeats the condition, and would nest its parents' cuts.
         String cut = parentsCut;
         List<CutLevel> cutLevels = new ArrayList<>();
+        List<Map<String, Object>> holding = List.of();
         LevelsTogether together = start > 0 || levelsAhead.isEmpty() ? null : levelsAhead.get(levelInner(chain, 0, from, where, "", true));
         for (int i = start; i < chain.size(); i++) {
             Grouped level = chain.get(i);
@@ -8943,7 +8944,8 @@ public class InfinoAggregationProcessor {
             // own min_doc_count: a shard of several takes the lower
             // shard_min_doc_count as its level's, 0 by default, and stock fills
             // zeros only for a request that asks for them.
-            boolean zeroCounts = i == 0 && level.terms && level.builder instanceof TermsAggregationBuilder requested && requested.minDocCount() == 0;
+            boolean listsEmpty = listsEmpty(level);
+            boolean zeroCounts = i == 0 && listsEmpty;
             List<Map<String, Object>> rows;
             if (zeroCounts && total == 0) {
                 // No row of this index matches the query: every term counts zero.
@@ -9022,24 +9024,29 @@ public class InfinoAggregationProcessor {
             countsByLevel.add(new ParentCounts(dropped, errors));
             if (zeroCounts) {
                 rows = withZeroCountTerms(level, rows, total == 0 ? null : inner.get());
+            } else if (listsEmpty) {
+                rows = withZeroCountTerms(chain, i, rows, kept, from, where + cut);
             }
             if (rows.size() >= CHARGED_GROUPS) {
                 memory.chargeOrBreak(InfinoRowMemory.bytesOf(rows.size(), rows.get(0).size()));
             }
             rowsByLevel.add(rows);
-            kept = keyTuples(rows, i);
-            hitsByLevel.add(levelHits(chain, i, level.hits, kept, from, where + cut));
+            // Nothing is read under a term without a row, unless the level below lists its own.
+            holding = listsEmpty ? rows.stream().filter(row -> asLong(row.get("doc_count")) > 0).toList() : rows;
+            kept = keyTuples(i + 1 < chain.size() && listsEmpty(chain.get(i + 1)) ? rows : holding, i);
+            List<List<Object>> held = keyTuples(holding, i);
+            hitsByLevel.add(levelHits(chain, i, level.hits, held, from, where + cut));
             if (level.metrics.stream().anyMatch(m -> m.hdr() || m.perValue())) {
                 // The histograms of the level's HDR metrics, for its own buckets when
                 // they are few enough to name, else under the parents' it was read under
                 // and over the rows with the level's key: a metric script stock never
                 // runs on a row in no bucket may fail on it.
-                String histogramsOf = kept.size() <= MAX_PARENT_TUPLES
-                    ? " AND " + bucketsRestriction(chain, kept, i + 1)
+                String histogramsOf = held.size() <= MAX_PARENT_TUPLES
+                    ? " AND " + bucketsRestriction(chain, held, i + 1)
                     : restriction.get() + " AND " + presence(level.keyExpr, level.source);
-                readHistograms(level.metrics, rows, levelKeyCols(chain, i), from, where + cut + histogramsOf, levelMultiKeys(chain, i));
+                readHistograms(level.metrics, holding, levelKeyCols(chain, i), from, where + cut + histogramsOf, levelMultiKeys(chain, i));
             }
-            if (rows.isEmpty()) {
+            if (kept.isEmpty()) {
                 break;
             }
             if (i + 1 < chain.size() && kept.size() > mostBuckets(chain, kept, i + 1)) {
@@ -9060,8 +9067,8 @@ public class InfinoAggregationProcessor {
         String leafWhere = where + leafCut;
         List<CutLevel> cutByBucket = multiValued ? cutLevels : List.of();
         // One bucket reads its own foreground, unless it was read with the parent level's groups.
-        if (rowsByLevel.get(chain.size() - 1).size() > 1 || (chain.size() == 1 && leafChild instanceof Significant s && fused.containsKey(s))) {
-            prefetchSignificant(chain, kept, rowsByLevel.get(chain.size() - 1), leafChild, from, leafWhere);
+        if (holding.size() > 1 || (chain.size() == 1 && leafChild instanceof Significant s && fused.containsKey(s))) {
+            prefetchSignificant(chain, kept, holding, leafChild, from, leafWhere);
         }
         BiFunction<List<Object>, Long, List<InternalAggregation>> under;
         if (leafChild == null || kept.isEmpty()) {
@@ -9077,7 +9084,17 @@ public class InfinoAggregationProcessor {
             );
         }
         var byParent = byParent(rowsByLevel);
-        return (parent, count) -> fold(chain, start, parent, byParent, hitsByLevel, countsByLevel, count, under);
+        // The terms without a row share one answer, the one over no rows.
+        Supplier<List<InternalAggregation>> underNone = new CachedSupplier<>(() -> evalChildren(leafChild, from, "(" + where + ") AND FALSE", 0));
+        BiFunction<List<Object>, Long, List<InternalAggregation>> underLeaf = leafChild == null
+            ? null
+            : (keys, count) -> count == 0 ? underNone.get() : under.apply(keys, count);
+        return (parent, count) -> fold(chain, start, parent, byParent, hitsByLevel, countsByLevel, count, underLeaf);
+    }
+
+    /** Whether {@code level} also lists the index's terms that no row holds. */
+    private static boolean listsEmpty(Grouped level) {
+        return level.terms && level.builder instanceof TermsAggregationBuilder requested && requested.minDocCount() == 0;
     }
 
     /** The buckets some levels kept, for what is under each to be read together: the levels, each bucket's keys, and the rows they leave out, as readChain's cut. */
@@ -9107,15 +9124,14 @@ public class InfinoAggregationProcessor {
 
     /**
      * What builds {@code child} for a bucket of {@code parents} from reads made once for all of them. Null when each bucket has to be
-     * read on its own: a significant_terms or composite, a terms level that lists the terms no row of a bucket holds, a level over a
-     * parent's own field of several values, or a statement over all of the buckets that is refused.
+     * read on its own: a significant_terms or composite, a level over a parent's own field of several values, or a statement over all of the buckets that is refused.
      */
     private BiFunction<List<Object>, Long, InternalAggregation> aggregationUnder(BucketSpec child, Parents parents, String from, String where) {
         try {
             if (child instanceof Explicit e) {
                 return e.kind == ExplicitKind.GLOBAL ? null : explicitUnder(e, parents, from, where);
             }
-            if (!(child instanceof Grouped g) || g.builder instanceof TermsAggregationBuilder t && t.minDocCount() == 0) {
+            if (!(child instanceof Grouped g)) {
                 return null;
             }
             List<Grouped> levels = chainOf(g);
@@ -9736,10 +9752,30 @@ public class InfinoAggregationProcessor {
         if (level.source.unmappedField()) {
             return rows;
         }
-        // Every zero bucket has a zero count and empty metrics, so they tie on
-        // every order but the key's, which orderClause always appends: only
-        // the first size of them by key can reach the level's cut, and the
-        // engine sorts and cuts them, so no more than size reach the heap.
+        // A zero bucket adds nothing to the count of the rows with a term.
+        Object keyedTotal = rows.isEmpty() ? 0L : rows.get(0).get("keyed_total");
+        List<Map<String, Object>> groups = new ArrayList<>(rows);
+        boolean zeros = false;
+        for (Object term : indexTerms(level, inner, level.size)) {
+            Map<String, Object> zero = new HashMap<>();
+            zero.put("k0", term);
+            zero.put("doc_count", 0L);
+            zero.put("keyed_total", keyedTotal);
+            groups.add(zero);
+            zeros = true;
+        }
+        if (!zeros) {
+            return rows;
+        }
+        sortTerms(sortTermsOf(level.orderTemplate, level.metrics), level.keyKind, "k0", groups);
+        return groups.size() <= level.size ? groups : new ArrayList<>(groups.subList(0, level.size));
+    }
+
+    /**
+     * The first {@code most} terms of the index the request may see, in the level's key order, less those of {@code inner} (null for
+     * none). Terms no row holds tie on every order but the key's, so of those no more than the level's size can reach its cut.
+     */
+    private List<Object> indexTerms(Grouped level, String inner, int most) {
         boolean descending = false;
         for (String term : level.orderTemplate.split(", ")) {
             String[] parts = term.split(" ");
@@ -9750,28 +9786,96 @@ public class InfinoAggregationProcessor {
         }
         // Only the keys: a metric over a field of several values reads figures the plain table lacks.
         String all = levelInner(List.of(level), 0, allRows(), globalWhere(), "", true, false, level.minDocCount);
-        String unmatched = inner == null
+        String terms = inner == null
             ? "SELECT k0 FROM (" + all + ") terms GROUP BY k0"
             : "SELECT k0 FROM (" + all + ") terms EXCEPT SELECT k0 FROM (" + inner + ") matched";
-        String sql = "SELECT k0 FROM (" + unmatched + ") zero ORDER BY " + (level.keyKind == KeyKind.IP ? InfinoIp.key("k0") : "k0")
-            + (descending ? " DESC" : " ASC") + " LIMIT " + level.size;
-        // A zero bucket adds nothing to the count of the rows with a term.
-        Object keyedTotal = rows.isEmpty() ? 0L : rows.get(0).get("keyed_total");
-        List<Map<String, Object>> groups = new ArrayList<>(rows);
-        boolean zeros = false;
-        for (Map<String, Object> row : InfinoNative.sqlRows(sql)) {
-            Map<String, Object> zero = new HashMap<>();
-            zero.put("k0", row.get("k0"));
-            zero.put("doc_count", 0L);
-            zero.put("keyed_total", keyedTotal);
-            groups.add(zero);
-            zeros = true;
-        }
-        if (!zeros) {
+        String sql = "SELECT k0 FROM (" + terms + ") zero ORDER BY " + (level.keyKind == KeyKind.IP ? InfinoIp.key("k0") : "k0")
+            + (descending ? " DESC" : " ASC") + " LIMIT " + most;
+        return InfinoNative.sqlRows(sql).stream().map(row -> row.get("k0")).toList();
+    }
+
+    /**
+     * {@link #withZeroCountTerms(Grouped, List, String)} for level {@code i}, under each of {@code parents}: the index's terms are read
+     * once, twice the level's size of them, since a bucket's own rows leave out at most its size. A bucket whose rows fill the size
+     * may have more terms than it shows ({@link #termsHeld}), which only matters where a term without a row could sort before them.
+     */
+    private List<Map<String, Object>> withZeroCountTerms(
+        List<Grouped> chain,
+        int i,
+        List<Map<String, Object>> rows,
+        List<List<Object>> parents,
+        String from,
+        String where
+    ) {
+        Grouped level = chain.get(i);
+        if (level.source.unmappedField() || parents.isEmpty()) {
             return rows;
         }
-        sortTerms(sortTermsOf(level.orderTemplate, level.metrics), level.keyKind, groups);
-        return groups.size() <= level.size ? groups : new ArrayList<>(groups.subList(0, level.size));
+        boolean zerosLast = level.orderTemplate.startsWith("doc_count DESC");
+        boolean byKey = level.orderTemplate.startsWith("{key}");
+        String key = "k" + i;
+        int read = 2 * level.size;
+        List<Object> terms = indexTerms(level, null, read);
+        List<SortTerm> order = sortTermsOf(level.orderTemplate, level.metrics);
+        Map<List<String>, List<Map<String, Object>>> byParent = new HashMap<>();
+        rows.forEach(row -> byParent.computeIfAbsent(parentKey(row, i), p -> new ArrayList<>()).add(row));
+        Predicate<List<Object>> full = parent -> byParent.getOrDefault(tupleKey(parent), List.of()).size() >= level.size;
+        Map<List<String>, Set<String>> heldByFull = new HashMap<>();
+        List<List<Object>> asked = zerosLast || byKey ? List.of() : parents.stream().filter(full).toList();
+        while (!asked.isEmpty()) {
+            heldByFull.putAll(termsHeld(chain, i, terms, asked, from, where));
+            // A bucket holding most of the terms read needs more of them, if the index has more.
+            int known = terms.size();
+            asked = known < read ? List.of() : asked.stream().filter(parent -> known - heldByFull.getOrDefault(tupleKey(parent), Set.of()).size() < level.size).toList();
+            if (!asked.isEmpty()) {
+                read *= 4;
+                terms = indexTerms(level, null, read);
+            }
+        }
+        int requested = ((TermsAggregationBuilder) level.builder).size();
+        long buckets = 0;
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (List<Object> parent : parents) {
+            List<Map<String, Object>> groups = byParent.getOrDefault(tupleKey(parent), new ArrayList<>());
+            boolean isFull = full.test(parent);
+            if (!isFull || !zerosLast) {
+                Set<String> held = new HashSet<>(heldByFull.getOrDefault(tupleKey(parent), Set.of()));
+                groups.forEach(row -> held.add(keyString(row.get(key))));
+                List<Object> absent = terms.stream().filter(term -> !held.contains(keyString(term))).limit(level.size).toList();
+                Object keyedTotal = groups.isEmpty() ? 0L : groups.get(0).get("keyed_total");
+                absent.forEach(term -> {
+                    Map<String, Object> zero = new HashMap<>();
+                    for (int j = 0; j < i; j++) {
+                        zero.put("k" + j, parent.get(j));
+                    }
+                    zero.put(key, term);
+                    zero.put("doc_count", 0L);
+                    zero.put("keyed_total", keyedTotal);
+                    groups.add(zero);
+                });
+                sortTerms(order, level.keyKind, key, groups);
+            }
+            out.addAll(groups.size() <= level.size ? groups : groups.subList(0, level.size));
+            // The reduce keeps, and counts, no more than the size asked for.
+            buckets += Math.min(groups.size(), requested);
+            if (buckets > InfinoSearch.maxBuckets()) {
+                new MultiBucketConsumerService.MultiBucketConsumer(InfinoSearch.maxBuckets(), new NoopCircuitBreaker(CircuitBreaker.REQUEST)).accept((int) buckets);
+            }
+        }
+        return out;
+    }
+
+    /** Which of {@code terms}, keys of level {@code i}, the rows of each of {@code parents} hold, by {@link #tupleKey}, read for all of them at once. */
+    private static Map<List<String>, Set<String>> termsHeld(List<Grouped> chain, int i, List<Object> terms, List<List<Object>> parents, String from, String where) {
+        Map<List<String>, Set<String>> held = new HashMap<>();
+        if (parents.isEmpty() || terms.isEmpty()) {
+            return held;
+        }
+        String among = " AND " + tupleRestriction(List.of(chain.get(i)), terms.stream().map(Collections::singletonList).toList(), 1, true, null, null);
+        for (Map<String, Object> row : rowsUnder(chain.subList(0, i), parents, in -> groupStatement(levelKeyCols(chain, i), "", from, where + among + in, levelMultiKeys(chain, i), ""))) {
+            held.computeIfAbsent(parentKey(row, i), p -> new HashSet<>()).add(keyString(row.get("k" + i)));
+        }
+        return held;
     }
 
     /**
@@ -10818,7 +10922,7 @@ public class InfinoAggregationProcessor {
         if (fusedKeyedTotal != null) {
             keyedTotal = fusedKeyedTotal;
         }
-        sortTerms(order, level.keyKind, groups);
+        sortTerms(order, level.keyKind, "k0", groups);
         List<Map<String, Object>> out = new ArrayList<>();
         for (Map<String, Object> group : groups.subList(0, Math.min(level.size, groups.size()))) {
             Map<String, Object> row = new HashMap<>(group);
@@ -10890,7 +10994,7 @@ public class InfinoAggregationProcessor {
      * ({@link Metric#orderValue}) are compared as stock's order by an
      * aggregation does: NaN, an empty average, last in either direction.
      */
-    private static void sortTerms(List<SortTerm> order, KeyKind keyKind, List<Map<String, Object>> groups) {
+    private static void sortTerms(List<SortTerm> order, KeyKind keyKind, String keyAlias, List<Map<String, Object>> groups) {
         if (groups.size() < 2) {
             return;
         }
@@ -10919,7 +11023,7 @@ public class InfinoAggregationProcessor {
             for (int i = 0; i < values.length; i++) {
                 values[i] = paths.get(i).metric().orderValue(paths.get(i).stat(), group);
             }
-            keyed.add(new Keyed(group, asLong(group.get("doc_count")), sortKey(keyKind, group.get("k0")), values));
+            keyed.add(new Keyed(group, asLong(group.get("doc_count")), sortKey(keyKind, group.get(keyAlias)), values));
         }
         keyed.sort(by);
         for (int i = 0; i < keyed.size(); i++) {

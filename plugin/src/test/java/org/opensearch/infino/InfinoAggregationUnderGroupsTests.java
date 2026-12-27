@@ -143,7 +143,22 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
         ));
         out.put("a level over a field of several values", List.of(() -> AggregationBuilders.missing("none").field("tag").subAggregation(AggregationBuilders.terms("several").field("several"))));
         out.put("top hits", List.of(() -> range().subAggregation(AggregationBuilders.topHits("top").size(2).sort("at", SortOrder.DESC))));
+        List<BucketOrder> orders = List.of(BucketOrder.count(false), BucketOrder.key(true), BucketOrder.key(false), BucketOrder.count(true), BucketOrder.aggregation("avg", true));
+        for (BucketOrder order : orders) {
+            // Twenty hold every term; three are full where a bucket holds many.
+            for (int size : order == orders.get(3) || order == orders.get(4) ? List.of(20) : List.of(20, 3)) {
+                out.put(size + " terms, those with no row too, by " + Strings.toString(XContentType.JSON, order), List.of(
+                    () -> empty("tags", size, order),
+                    () -> range().subAggregation(empty("tags", size, order).subAggregation(AggregationBuilders.terms("inner").field("few").size(2)))
+                ));
+            }
+        }
         return out;
+    }
+
+    /** The terms of the index in {@code order}, those no row of the bucket holds too. */
+    private static AggregationBuilder empty(String name, int size, BucketOrder order) {
+        return AggregationBuilders.terms(name).field("tag").minDocCount(0).size(size).shardSize(size).order(order).subAggregation(AggregationBuilders.avg("avg").field("n"));
     }
 
     /** The statements a search runs follow from its shape, not from how many buckets the data gives a level. */
@@ -151,11 +166,42 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
         together().forEach((name, under) -> assertEquals(name, statements("few", under), statements("many", under)));
     }
 
+    /** Nothing is read for a term no row of a group holds, and full groups share the read of what else they hold. */
+    public void testTermsWithoutARowCostNoStatementEach() {
+        for (AggregationBuilder read : List.of(AggregationBuilders.significantTerms("odd").field("few"), AggregationBuilders.topHits("top").size(1).sort("at", SortOrder.DESC))) {
+            List<Integer> ran = new ArrayList<>();
+            for (int least : List.of(1, 0)) {
+                AggregationBuilder tags = AggregationBuilders.terms("tags").field("tag").size(20).minDocCount(least).subAggregation(read);
+                ran.add(statements("few", List.of(() -> AggregationBuilders.filter("two", QueryBuilders.termsQuery("tag", "t0", "t1")).subAggregation(tags))));
+            }
+            assertTrue(read.getName() + " " + ran, ran.get(1) <= ran.get(0) + 2);
+        }
+        List<Supplier<AggregationBuilder>> full = List.of(() -> empty("tags", 3, BucketOrder.count(true)));
+        assertEquals(statements("few", full), statements("many", full));
+    }
+
+    /** The limit of buckets counts the terms a group answers with, not the more it was read with. */
+    public void testTermsWithoutARowCountAsTheAnswerHoldsThem() {
+        AggregationBuilder level = AggregationBuilders.terms("level").field("many").size(MANY).subAggregation(AggregationBuilders.terms("tags").field("tag").size(3).minDocCount(0));
+        withMaxBuckets(MANY * 4, () -> {
+            Terms found = search(QueryBuilders.matchAllQuery(), level).get("level");
+            assertEquals(MANY, found.getBuckets().size());
+            found.getBuckets().forEach(bucket -> assertEquals(3, bucket.getAggregations().<Terms>get("tags").getBuckets().size()));
+        });
+        withMaxBuckets(MANY * 2, () -> expectThrows(MultiBucketConsumerService.TooManyBucketsException.class, () -> search(QueryBuilders.matchAllQuery(), level)));
+    }
+
     /** Each bucket holds what its aggregations answer over its own documents. */
     public void testEachBucketHoldsWhatItsDocumentsGive() {
         Map<String, List<Supplier<AggregationBuilder>>> cases = together();
-        cases.put("terms that lists the ones with no row", List.of(() -> range().subAggregation(AggregationBuilders.terms("tags").field("tag").minDocCount(0).size(20))));
         cases.put("ranges a document is in by any of its values", List.of(InfinoAggregationUnderGroupsTests::numbers));
+        // Buckets of two and of five of the index's terms, where the three first in order may be ones without a row.
+        for (BucketOrder order : List.of(BucketOrder.count(true), BucketOrder.aggregation("avg", true))) {
+            cases.put("some of the terms, by " + Strings.toString(XContentType.JSON, order), List.of(() -> AggregationBuilders.filters("some",
+                new FiltersAggregator.KeyedFilter("two", QueryBuilders.termsQuery("tag", "t0", "t1")),
+                new FiltersAggregator.KeyedFilter("five", QueryBuilders.termsQuery("tag", "t0", "t1", "t10", "t11", "t12"))
+            ).subAggregation(empty("tags", 3, order))));
+        }
         cases.put("significant terms", List.of(() -> filters().subAggregation(AggregationBuilders.significantTerms("odd").field("tag"))));
         cases.put("a text filter", List.of(() -> AggregationBuilders.filter("rare", QueryBuilders.matchQuery("message", "rare"))));
         cases.put("conditions on a field that is only a list", List.of(

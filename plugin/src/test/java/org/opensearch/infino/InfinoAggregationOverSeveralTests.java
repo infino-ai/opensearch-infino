@@ -70,6 +70,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -1394,6 +1395,31 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
         }
     }
 
+    /** Under a group, the terms no document holds are those of the indices with a document in the group, as a stock shard lists only its own. */
+    public void testTermsWithoutARowAreOfTheIndicesHoldingTheGroup() {
+        Map<Index, List<String>> rows = new LinkedHashMap<>();
+        rows.put(new Index("over_several_zero_a", "_na_"), List.of("{\"g\":\"x\",\"k\":\"k0\"}", "{\"g\":\"x\",\"k\":\"k5\"}", "{\"g\":\"z\",\"k\":\"k0\"}"));
+        rows.put(new Index("over_several_zero_b", "_na_"), List.of("{\"g\":\"y\",\"k\":\"k1\"}", "{\"g\":\"y\",\"k\":\"k4\"}", "{\"g\":\"z\",\"k\":\"k4\"}"));
+        try {
+            rows.forEach((index, documents) -> {
+                InfinoNative.dropTable(index.getName());
+                InfinoNative.ensureTable(index.getName(), "{\"properties\":{\"g\":{\"type\":\"keyword\"},\"k\":{\"type\":\"keyword\"}}}");
+                index(index.getName(), documents);
+            });
+            SearchSourceBuilder source = new SearchSourceBuilder().size(0)
+                .aggregation(AggregationBuilders.terms("g").field("g").order(BucketOrder.key(true)).subAggregation(AggregationBuilders.terms("k").field("k").minDocCount(0)));
+            Terms groups = InfinoSearch.search(List.copyOf(rows.keySet()), Index::getName, index -> InfinoAccess.NONE, source, null, null, null, true, null, System.nanoTime()).response().getAggregations().get("g");
+            List<String> found = new ArrayList<>();
+            for (Terms.Bucket group : groups.getBuckets()) {
+                Terms terms = group.getAggregations().get("k");
+                terms.getBuckets().forEach(term -> found.add(group.getKeyAsString() + " " + term.getKeyAsString() + " " + term.getDocCount()));
+            }
+            assertEquals(List.of("x k0 1", "x k5 1", "y k1 1", "y k4 1", "z k0 1", "z k4 1", "z k1 0", "z k5 0"), found);
+        } finally {
+            rows.keySet().forEach(index -> InfinoNative.dropTable(index.getName()));
+        }
+    }
+
     /**
      * A minimum document count applies to a bucket's documents in every index
      * together: a search over several indices answers as one over an index
@@ -1428,7 +1454,12 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
             for (int round = 0; round < 60; round++) {
                 AggregationBuilder agg = minimumCounted("outer");
                 if (randomBoolean()) {
-                    agg.subAggregation(minimumCounted("inner"));
+                    AggregationBuilder inner = minimumCounted("inner");
+                    if (inner instanceof TermsAggregationBuilder t && t.minDocCount() == 0) {
+                        // Under a group, each index lists only its own terms (testTermsWithoutARowAreOfTheIndicesHoldingTheGroup).
+                        t.minDocCount(1);
+                    }
+                    agg.subAggregation(inner);
                 }
                 if (randomBoolean()) {
                     agg.subAggregation(AggregationBuilders.sum("s").field("v"));
