@@ -6505,7 +6505,7 @@ public class InfinoAggregationProcessor {
         String page = "(" + where + ")" + histogramSpan(levels, kept, n);
         Map<List<String>, List<List<Map<String, Object>>>> hits = null;
         try {
-            readHistograms(c.metrics, rows, levelKeyCols(levels, n - 1), from, page + " AND " + bucketsRestriction(levels, kept, n), levelMultiKeys(levels, n - 1));
+            readHistograms(c.metrics, rows, levelKeyCols(levels, n - 1), from, page, levelMultiKeys(levels, n - 1), statement -> rowsUnder(levels, kept, "", statement));
             hits = levelHits(levels, n - 1, c.hits, kept, from, page);
         } catch (RuntimeException e) {
             if (!refusedTogether(e)) {
@@ -6841,6 +6841,7 @@ public class InfinoAggregationProcessor {
     /** Whether {@code level} is a histogram {@link #walkedHistogram} computes, its metrics and table aside. */
     private static boolean plainHistogram(Grouped level) {
         return !level.terms
+            && (level.date != null || level.hist != null)
             && level.hits.isEmpty()
             && level.within == null
             && plainColumn(level.source)
@@ -9706,46 +9707,41 @@ public class InfinoAggregationProcessor {
      * The groups of a histogram or date_histogram level ({@code inner}, keyed
      * by {@code aliases}), in key order, read only up to one past
      * {@code maxBuckets} ({@code search.max_buckets}), so no more groups than
-     * the limit reach the heap. A group missing a key (rows without the
-     * field, or under a parent's missing key) is no bucket, so it is left
-     * out. Past the limit the level fails with stock's own error, raised by
+     * the limit reach the heap. A group missing the level's own key, the last
+     * (rows without the field), is no bucket, so it is left out; one missing a
+     * parent's is, under a composite's bucket for the missing. Past the limit the level fails with stock's own error, raised by
      * stock's bucket counter, as stock's reduce raises it: for every bucket
      * of the level at once, so the groups are counted in the engine first,
      * one count and no rows.
      *
-     * <p>The groups are read with no condition on their keys, and those
-     * missing one dropped here: a condition on a grouped statement's keys is
+     * <p>The groups are read with no condition on their key, and those
+     * missing it dropped here: a condition on a grouped statement's keys is
      * moved under its GROUP BY, where each row's key is computed a second
      * time, and a date key costs more than the grouping itself (a minute
      * histogram over 19M rows read in 87 ms rather than 57). The groups
-     * missing a key sort after every bucket instead, which costs a sort of
+     * missing it sort after every bucket instead, which costs a sort of
      * the groups, not of the rows. So one read answers: when it is full and
-     * holds a group missing a key, every bucket sorted before that group and
-     * is in it; when every group it holds has its keys, there are more
+     * holds a group missing its key, every bucket sorted before that group and
+     * is in it; when every group it holds has its key, there are more
      * buckets than the limit. A level with metrics leaves out the rows
      * missing its key in {@code inner} itself, by a check on the value
      * ({@link #presence}), so its metrics never run on a row stock puts in
      * no bucket.
      */
     static List<Map<String, Object>> boundedByMaxBuckets(String inner, List<String> aliases, int maxBuckets) {
-        List<String> missing = new ArrayList<>();
-        List<String> present = new ArrayList<>();
-        for (String alias : aliases) {
-            missing.add(alias + " IS NULL");
-            present.add(alias + " IS NOT NULL");
-        }
-        // Each key's own NULLS LAST is not enough under a parent: (0, NULL)
-        // sorts before (1, 0). The flag puts every group missing a key last.
-        String order = " ORDER BY (" + String.join(" OR ", missing) + "), " + String.join(", ", aliases);
+        String key = aliases.get(aliases.size() - 1);
+        // The key's own NULLS LAST is not enough under a parent: (0, NULL)
+        // sorts before (1, 0). The flag puts every group missing its key last.
+        String order = " ORDER BY (" + key + " IS NULL), " + String.join(", ", aliases);
         List<Map<String, Object>> rows = sqlRows("SELECT * FROM (" + inner + ") t" + order + " LIMIT " + ((long) maxBuckets + 1));
         List<Map<String, Object>> keyed = new ArrayList<>(rows.size());
         for (Map<String, Object> row : rows) {
-            if (aliases.stream().allMatch(alias -> row.get(alias) != null)) {
+            if (row.get(key) != null) {
                 keyed.add(row);
             }
         }
         if (keyed.size() > maxBuckets) {
-            String buckets = "FROM (" + inner + ") t WHERE " + String.join(" AND ", present);
+            String buckets = "FROM (" + inner + ") t WHERE " + key + " IS NOT NULL";
             long groups = asLong(sqlRows("SELECT COUNT(*) AS n " + buckets).get(0).get("n"));
             new MultiBucketConsumerService.MultiBucketConsumer(maxBuckets, new NoopCircuitBreaker(CircuitBreaker.REQUEST)).accept(
                 (int) Math.min(Integer.MAX_VALUE, Math.max(groups, keyed.size()))

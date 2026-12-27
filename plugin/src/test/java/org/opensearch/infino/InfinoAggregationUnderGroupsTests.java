@@ -349,6 +349,7 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
                 ? QueryBuilders.boolQuery().mustNot(QueryBuilders.existsQuery("sometimes"))
                 : QueryBuilders.rangeQuery("sometimes").gte(key).lt(((Number) key).doubleValue() + 10)
         ));
+        sources.put("at", new Keyed(() -> new TermsValuesSourceBuilder("at").field("at"), key -> QueryBuilders.termQuery("at", key)));
         sources.put("day", new Keyed(
             () -> new DateHistogramValuesSourceBuilder("day").field("at").calendarInterval(DateHistogramInterval.DAY).timeZone(zone),
             key -> QueryBuilders.rangeQuery("at").gte(key).lt(Instant.ofEpochMilli((Long) key).atZone(zone).plusDays(1).toInstant().toEpochMilli())
@@ -359,6 +360,11 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
             () -> range().subAggregation(AggregationBuilders.topHits("top").size(1).sort("at", SortOrder.DESC)),
             () -> filters().subAggregation(AggregationBuilders.avg("avg").field("n")),
             () -> AggregationBuilders.terms("tags").field("tag").size(3),
+            () -> AggregationBuilders.histogram("twenties").field("n").interval(20).minDocCount(1).subAggregation(AggregationBuilders.max("last").field("n")),
+            () -> AggregationBuilders.dateHistogram("days").field("at").calendarInterval(DateHistogramInterval.DAY).minDocCount(1)
+                .subAggregation(AggregationBuilders.histogram("fifties").field("n").interval(50).minDocCount(1)),
+            () -> AggregationBuilders.terms("others").field("few").size(3).subAggregation(AggregationBuilders.max("last").field("n")),
+            () -> AggregationBuilders.terms("all").field("few").minDocCount(0),
             () -> AggregationBuilders.filter("low", QueryBuilders.rangeQuery("n").lt(50)).subAggregation(AggregationBuilders.terms("several").field("several"))
         ));
         List<String> names = new ArrayList<>(sources.keySet());
@@ -366,6 +372,7 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
         pages.add(List.of("few", "no tag first"));
         pages.add(List.of("no tag last", "tens"));
         pages.add(List.of("day", "several"));
+        pages.add(List.of("tens", "day"));
         pages.add(List.of("ips", "ratio", "few"));
         for (List<String> page : pages) {
             Map<String, Object> after = null;
