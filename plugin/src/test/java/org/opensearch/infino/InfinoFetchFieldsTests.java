@@ -22,6 +22,8 @@ import org.opensearch.search.fetch.StoredFieldsContext;
 import org.opensearch.search.fetch.subphase.FieldAndFormat;
 import org.opensearch.test.OpenSearchTestCase;
 
+import java.math.BigInteger;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -342,6 +344,62 @@ public class InfinoFetchFieldsTests extends OpenSearchTestCase {
             InfinoAccess.NONE
         );
         return h.field("target") == null ? null : h.field("target").getValues();
+    }
+
+    /** Numbers, booleans and addresses sent as another type are shown as the field's; a keyword's as text; a vector, a point and a masked field's as sent. */
+    public void testDocValuesAreOfTheFieldsTypeWhateverWasSent() {
+        String table = "doc_value_types";
+        InfinoNative.dropTable(table);
+        try {
+            InfinoNative.ensureTable(
+                table,
+                "{\"properties\":{\"k\":{\"type\":\"keyword\"},\"l\":{\"type\":\"long\"},\"i\":{\"type\":\"integer\"},\"d\":{\"type\":\"double\"},\"f\":{\"type\":\"float\"},"
+                    + "\"sf\":{\"type\":\"scaled_float\",\"scaling_factor\":100},\"b\":{\"type\":\"boolean\"},\"addr\":{\"type\":\"ip\"},\"point\":{\"type\":\"geo_point\"},\"xy\":{\"type\":\"xy_point\"},\"secret\":{\"type\":\"keyword\"},\"v\":{\"type\":\"knn_vector\",\"dimension\":16},\"bad\":{\"type\":\"long\",\"ignore_malformed\":true},\"text\":{\"type\":\"text\"}}}"
+            );
+            // A point's column is there once a document holds one.
+            assertEquals(1, InfinoNative.indexBatch(table, new String[] { "p" }, new String[] { "{\"point\":[2.5,1.5],\"xy\":[9.5,8.5],\"v\":[1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}" }, 1).ok());
+            Map<String, InfinoNative.Column> cols = new HashMap<>(InfinoNative.columns(table));
+            assertTrue(cols.get("point").isString());
+            cols.compute("secret", (name, c) -> c.masked(v -> "hidden"));
+            String raw = "{\"k\":[true,3,1.5,12345678.9,0.0001,1e10,1e16,2.5e-7,-0.0,\"b\",\"3\"],\"l\":[5.7,\"4\"],\"i\":[3.9,\" 5 \",18446744073709551615],\"d\":2,\"f\":1.1,\"sf\":\"0.57\",\"b\":[true,\"false\"],\"addr\":[\"::ffff:10.0.0.2\",\"10.0.0.1\"],\"point\":[2.5,1.5],\"xy\":[9.5,8.5],\"secret\":[\"b\",\"a\"],\"v\":[0.9,0.1,0,0,0,0,0,0,0,0,0,0,0,0,0,1],\"bad\":\"x\",\"text\":7}";
+            SearchHit h = new SearchHit(0, "d", Map.of(), Map.of());
+            InfinoSearch.fillRequested(
+                h,
+                raw,
+                InfinoMappingSource.WHOLE,
+                InfinoRangeFetch.Requested.NONE,
+                List.of(field("*")),
+                List.of(),
+                cols,
+                List.of(),
+                InfinoSearch.CopyTargets.NONE,
+                Map.of(),
+                InfinoAccess.NONE
+            );
+            Map<String, List<Object>> shown = new HashMap<>();
+            h.getDocumentFields().forEach((name, field) -> shown.put(name, field.getValues()));
+            assertEquals(List.of(7), shown.remove("text"));
+            assertEquals(List.of(0.9, 0.1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1), shown.remove("v"));
+            assertEquals(
+                Map.ofEntries(
+                    Map.entry("k", List.of("-0.0", "0.0001", "1.5", "10000000000.0", "12345678.9", "1e+16", "2.5e-7", "3", "b", "true")),
+                    Map.entry("l", List.of(4L, 5L)),
+                    Map.entry("i", List.of(3L, 5L, new BigInteger("18446744073709551615"))),
+                    Map.entry("d", List.of(2.0)),
+                    Map.entry("f", List.of((double) 1.1f)),
+                    Map.entry("sf", List.of(0.5700000000000001)),
+                    Map.entry("b", List.of(false, true)),
+                    Map.entry("bad", List.of()),
+                    Map.entry("addr", List.of("10.0.0.1", "10.0.0.2")),
+                    Map.entry("point", List.of(2.5, 1.5)),
+                    Map.entry("xy", List.of(9.5, 8.5)),
+                    Map.entry("secret", List.of("b", "a"))
+                ),
+                shown
+            );
+        } finally {
+            InfinoNative.dropTable(table);
+        }
     }
 
     /** {@code target} of column type {@code type}, with a list column of that element. */

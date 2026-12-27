@@ -1009,6 +1009,25 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
         assertEquals(MEDIAN, median(WITH, USER_LONG), 1);
     }
 
+    /** A point's column is text, so it is read as one with another index's keyword column. */
+    public void testAPointInOneIndexAndAKeywordInAnotherAreOneKind() {
+        String point = "over_several_point";
+        String keyword = "over_several_point_keyword";
+        try {
+            InfinoNative.dropTable(point);
+            InfinoNative.dropTable(keyword);
+            InfinoNative.ensureTable(point, "{\"properties\":{\"user\":{\"type\":\"geo_point\"}}}");
+            InfinoNative.ensureTable(keyword, "{\"properties\":{\"user\":{\"type\":\"keyword\"}}}");
+            index(point, List.of("{\"user\":\"1.5,2.5\"}", "{\"user\":\"3.5,4.5\"}"));
+            index(keyword, List.of("{\"user\":\"a\"}", "{\"user\":\"a\"}"));
+            assertEquals(3, cardinality(point, keyword));
+            assertEquals(3, cardinality(keyword, point));
+        } finally {
+            InfinoNative.dropTable(point);
+            InfinoNative.dropTable(keyword);
+        }
+    }
+
     /**
      * An index the search reads no row of (the security plugin's own) takes no
      * part in an aggregation over several indices read as one: its columns

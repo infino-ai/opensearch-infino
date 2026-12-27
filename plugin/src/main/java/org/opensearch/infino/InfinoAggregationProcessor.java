@@ -931,7 +931,12 @@ public class InfinoAggregationProcessor {
         return a.type().equals(b.type())
             && Objects.equals(a.elem(), b.elem())
             && a.fts() == b.fts()
-            && Objects.equals(a.fieldType(), b.fieldType());
+            && Objects.equals(typeBesideText(a), typeBesideText(b));
+    }
+
+    /** The field type of {@code c}, null for a point, whose column is text as a keyword's is. */
+    private static InfinoNative.FieldType typeBesideText(Column c) {
+        return c.fieldType() != null && c.fieldType().isPoint() ? null : c.fieldType();
     }
 
     /**

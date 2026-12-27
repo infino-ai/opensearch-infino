@@ -95,6 +95,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -3576,11 +3577,14 @@ public final class InfinoSearch {
     private static Object docValue(Column c, Object v) {
         try {
             if ("i64".equals(c.type())) {
-                return NumberFieldMapper.NumberType.LONG.parse(v, true).longValue();
+                if (v instanceof Integer || v instanceof Long) {
+                    return ((Number) v).longValue();
+                }
+                return NumberFieldMapper.NumberType.LONG.parse(v instanceof String s ? s.trim() : v, true).longValue();
             }
             if ("f64".equals(c.type())) {
                 return c.fieldType() != null && c.fieldType().rounds()
-                    ? c.fieldType().kept(v)
+                    ? c.fieldType().shown(v)
                     : NumberFieldMapper.NumberType.DOUBLE.parse(v, true).doubleValue();
             }
         } catch (IllegalArgumentException e) {
@@ -3593,6 +3597,14 @@ public final class InfinoSearch {
             return InfinoIp.canonical(v);
         }
         if (c.isString()) {
+            if (v instanceof Double d) {
+                // As the table holds a number sent to a string field: 12345678.9, where Java writes 1.23456789E7, and 1e+16.
+                if (Math.abs(d) < 1e-5 || Math.abs(d) >= 1e16) {
+                    return d.toString().replace(".0E", "E").replace("E-", "e-").replace("E", "e+");
+                }
+                String digits = new BigDecimal(d.toString()).stripTrailingZeros().toPlainString();
+                return digits.indexOf('.') < 0 ? digits + ".0" : digits;
+            }
             return String.valueOf(v);
         }
         return v;
@@ -3857,47 +3869,22 @@ public final class InfinoSearch {
 
     /**
      * A field's values as its doc values hold them, which is how stock hands
-     * out {@code docvalue_fields} ({@link #docValuesOrder}): a keyword's
-     * sorted by their UTF-8 bytes and each once, an address's by its 16-byte
-     * form and each once, a number's or boolean's in order with repeats kept.
-     * The source holds them as they were sent, so a session's protocols sent
-     * as {@code ["tcp", "http"]} are {@code ["http", "tcp"]} here, as on
-     * stock. A text or date column, an unknown field, and values the source
-     * holds as another type than the column's keep the source's order. So
-     * does a masked column: its values here are already the masks, and stock
-     * orders a masked field by the values it masks, which are not at hand.
-     * An address is read as stock indexed it ({@link InfinoIp#canonical}):
-     * two spellings of one address are one doc value, shown as stock prints
-     * it, and text that is no address has none.
+     * out {@code docvalue_fields}: each of the column's type
+     * ({@link #docValue}), in order ({@link #docValuesOrder}). A text, date,
+     * point or masked field, and one without a column, keep the source's values
+     * and order; stock orders a masked field by the values it masks.
      */
     private static List<Object> inDocValueOrder(List<Object> values, Column c) {
-        if (c == null || c.fts() || c.masked()) {
+        if (c == null || c.fts() || c.masked() || c.fieldType() != null && c.fieldType().isPoint()) {
             return values;
         }
         Column e = c.element();
-        if (isIp(e)) {
-            List<Object> addresses = new ArrayList<>(values.size());
-            for (Object v : values) {
-                String address = InfinoIp.canonical(v);
-                if (address != null) {
-                    addresses.add(address);
-                }
-            }
-            return docValuesOrder(addresses, true);
-        }
-        if (values.size() < 2) {
+        if (!(e.isNumeric() || e.isBoolean() || isIp(e) || e.isString())) {
             return values;
         }
-        boolean strings = true;
-        boolean numbersOrBooleans = true;
-        for (Object v : values) {
-            strings &= v instanceof String;
-            numbersOrBooleans &= v instanceof Number || v instanceof Boolean;
-        }
-        if (e.isString() && strings || (e.isNumeric() || e.isBoolean()) && numbersOrBooleans) {
-            return docValuesOrder(values, false);
-        }
-        return values;
+        // A table made outside the plugin may hold whole numbers past a long.
+        boolean whole = "i64".equals(e.type());
+        return docValuesOrder(values.stream().map(v -> whole && v instanceof BigInteger ? v : docValue(e, v)).filter(Objects::nonNull).toList(), isIp(e));
     }
 
     /** A source value's values, in order: an array inside an array is read through, as OpenSearch flattens arrays of arrays. */
