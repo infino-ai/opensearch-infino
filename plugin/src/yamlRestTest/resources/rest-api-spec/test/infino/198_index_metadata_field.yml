@@ -391,6 +391,8 @@
       search: { index: ixf_prx, body: { query: { range: { _index: { gte: a } } } } }
 ---
 "_index across a data stream's backing indices, Lucene twin":
+  - skip:
+      features: default_shards
   - do:
       indices.put_index_template:
         name: ixfds-luc-template
@@ -514,6 +516,8 @@
   - match: { count: 2 }
 ---
 "_index across a data stream's backing indices, shard mode":
+  - skip:
+      features: default_shards
   - do:
       indices.put_index_template:
         name: ixfds-def-template
@@ -637,6 +641,8 @@
   - match: { count: 2 }
 ---
 "_index across a data stream's backing indices, proxy mode":
+  - skip:
+      features: default_shards
   - do:
       indices.put_index_template:
         name: ixfds-prx-template

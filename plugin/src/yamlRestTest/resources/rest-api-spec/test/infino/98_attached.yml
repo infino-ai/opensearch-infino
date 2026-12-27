@@ -65,6 +65,8 @@
 
 ---
 "A template may ask for an attached index and leave the table to the request":
+  - skip:
+      features: default_shards
   - do:
       indices.put_index_template:
         name: attached_template
