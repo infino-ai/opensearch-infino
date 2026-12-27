@@ -3501,17 +3501,51 @@ public final class InfinoNative {
         return out;
     }
 
+    /** Fewest ids one statement reads from a small table; for fewer, a lookup each costs less. */
+    private static final int MIN_IDS_READ_TOGETHER = 10;
+
     /**
-     * The sources of these ids, by id, each looked up through the id
-     * column's index: a page's worth costs what its ids do, whatever the
-     * table holds. On a hosted account, where each lookup is a request the
-     * service counts against the account's rate, the bridge reads the ids in
-     * one statement for each few hundred of them instead, which the engine
-     * also answers from the id column's index rather than by reading the
-     * column. An id the table does not hold is absent; a lookup that fails
-     * throws, so a failed read is never taken for a deleted document.
+     * The sources of these ids, by id. An id the table does not hold is
+     * absent; a read that fails throws, so a failed read is never taken for a
+     * deleted document. One statement reads them from a table of few rows,
+     * which the engine answers without planning; {@link #lookedUpSources}
+     * reads them otherwise. An index numbers the rows it writes from zero, so
+     * a high number tells of many rows, deleted ones included. Low ones do not
+     * prove there are few, as an earlier index may have written the same table.
      */
     public static Map<String, String> sources(String name, Collection<String> osids) {
+        String past = InfinoQueryTranslator.SEQ + " IS NULL OR " + InfinoQueryTranslator.SEQ + " >= " + InfinoAggregationProcessor.MAX_WALKED_ROWS;
+        // SQL text cannot hold a NUL character.
+        if (osids.size() < MIN_IDS_READ_TOGETHER || osids.stream().anyMatch(id -> id.indexOf('\0') >= 0) || mayMatch(name, past)) {
+            return lookedUpSources(name, osids);
+        }
+        String columns = InfinoQueryTranslator.OSID + ", " + InfinoQueryTranslator.SOURCE;
+        InfinoRow.Page read = sqlRowsWithin(
+            // The engine answers without a plan only under a LIMIT, and an id a table holds twice gives two rows.
+            byIds(name, columns, osids, null) + " LIMIT " + InfinoAggregationProcessor.MAX_WALKED_ROWS,
+            Integer.MAX_VALUE
+        );
+        if (read == null || read.rows().size() == InfinoAggregationProcessor.MAX_WALKED_ROWS) {
+            return lookedUpSources(name, osids); // Rows past the limit may be missing.
+        }
+        Map<String, String> out = new HashMap<>();
+        for (Map<String, Object> row : read.rows()) {
+            if (row.get(InfinoQueryTranslator.SOURCE) instanceof String source && !source.isEmpty()) {
+                out.putIfAbsent((String) row.get(InfinoQueryTranslator.OSID), source);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * {@link #sources}, each id looked up through the id column's index: a
+     * page's worth costs what its ids do, whatever the table holds. On a
+     * hosted account, where each lookup is a request the service counts
+     * against the account's rate, the bridge reads the ids in one statement
+     * for each few hundred of them instead, which the engine also answers from
+     * the id column's index rather than by reading the column.
+     */
+    static Map<String, String> lookedUpSources(String name, Collection<String> osids) {
         Map<String, String> out = new HashMap<>();
         if (osids.isEmpty()) {
             return out;

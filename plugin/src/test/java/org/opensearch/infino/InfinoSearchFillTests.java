@@ -4,6 +4,8 @@
 
 package org.opensearch.infino;
 
+import com.sun.jna.Pointer;
+
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.index.Index;
 import org.opensearch.index.query.QueryBuilders;
@@ -26,7 +28,10 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.IntStream;
+import java.util.stream.LongStream;
 
 /**
  * A search over several indices reads each index's page without its hits'
@@ -39,9 +44,14 @@ public class InfinoSearchFillTests extends OpenSearchTestCase {
     private static final Index INDEX = new Index(TABLE, "_na_");
     private static final int DOCS = 4;
 
+    /** The statement that reads the sources of a page's ids. */
+    private static final Pattern SOURCES_READ = Pattern.compile("^SELECT osid, source FROM \"(.+)\" WHERE osid IN \\((.+)\\)");
+
     private InfinoLib real;
     /** The ids each source lookup asked for, one entry per lookup. */
     private final List<List<String>> lookups = new CopyOnWriteArrayList<>();
+    /** Whether a source lookup was one statement for all of its ids. */
+    private final AtomicBoolean readInStatement = new AtomicBoolean();
     /** The SQL statements the page and its fill run, one entry per statement. */
     private final List<String> statements = new CopyOnWriteArrayList<>();
     /** When set, the next source lookup first deletes the first document it asks for, as a delete landing between a page and its fill does. */
@@ -70,6 +80,7 @@ public class InfinoSearchFillTests extends OpenSearchTestCase {
         assertEquals(DOCS, InfinoNative.indexBatch(TABLE, ids, docs, DOCS).ok());
         lookups.clear();
         statements.clear();
+        readInStatement.set(false);
     }
 
     @Override
@@ -214,6 +225,88 @@ public class InfinoSearchFillTests extends OpenSearchTestCase {
         assertEquals(inTurn, deferred.hits());
     }
 
+    /** Writes {@code ids} into a table of their own, as an index's writer does: numbered from {@code seq}. */
+    private static void writeNumbered(long seq, String... ids) {
+        List<String> docs = IntStream.range(0, ids.length).mapToObj(i -> "{\"n\":" + i + "}").toList();
+        Pointer batch = InfinoNative.prepare(TABLE, List.of(ids), docs);
+        assertEquals(ids.length, InfinoNative.appendPrepared(TABLE, List.of(batch), List.of(), LongStream.range(seq, seq + ids.length).toArray()).ok());
+    }
+
+    private static void emptyTable() {
+        InfinoNative.dropTable(TABLE);
+        InfinoNative.ensureTable(TABLE, "{\"properties\":{\"n\":{\"type\":\"long\"}}}");
+    }
+
+    /** Sources read in one statement (many ids) are those of a lookup of each id (few ids). */
+    public void testSourcesAreThoseOfEachIdsLookup() {
+        String[] ids = IntStream.range(0, 40).mapToObj(i -> (i % 2 == 0 ? "it's " : "\\\"é") + i).toArray(String[]::new);
+        emptyTable();
+        writeNumbered(0, ids);
+        List<String> stored = new ArrayList<>(List.of(ids));
+        assertEquals(0, InfinoNative.deleteOsids(TABLE, new String[] { ids[1] }, 1));
+        stored.remove(ids[1]);
+        for (int asked : new int[] { 1, 30 }) {
+            List<String> page = new ArrayList<>(randomSubsetOf(asked, stored));
+            page.addAll(List.of(ids[1], "none", page.get(0)));
+            Map<String, String> each = InfinoNative.lookedUpSources(TABLE, page);
+            assertEquals(asked, each.size());
+            lookups.clear();
+            readInStatement.set(false);
+            assertEquals(each, InfinoNative.sources(TABLE, page));
+            assertEquals(1, lookups.size());
+            assertEquals(asked == 30, readInStatement.get());
+        }
+    }
+
+    /** An id the table holds twice takes no other id's place. */
+    public void testAnIdHeldTwiceLeavesEveryOtherHitItsSource() {
+        String[] ids = IntStream.range(0, 24).mapToObj(i -> "t" + i / 2).toArray(String[]::new);
+        emptyTable();
+        writeNumbered(0, ids);
+        List<String> page = Arrays.stream(ids).distinct().toList();
+        Map<String, String> sources = InfinoNative.sources(TABLE, page);
+        assertTrue(readInStatement.get());
+        assertEquals(InfinoNative.lookedUpSources(TABLE, page), sources);
+        assertEquals(12, sources.size());
+    }
+
+    /** A table that was written more rows than the engine reads without a plan, or that holds rows nobody numbered, keeps a lookup for each id. */
+    public void testATableThatMayBeLargeLooksEachIdUp() {
+        String[] ids = IntStream.range(0, 20).mapToObj(i -> "l" + i).toArray(String[]::new);
+        int most = InfinoAggregationProcessor.MAX_WALKED_ROWS;
+        for (long seq : new long[] { most - ids.length, most - ids.length + 1 }) {
+            emptyTable();
+            writeNumbered(seq, ids);
+            readInStatement.set(false);
+            assertEquals(20, InfinoNative.sources(TABLE, List.of(ids)).size());
+            assertEquals(seq + ids.length <= most, readInStatement.get());
+        }
+        emptyTable();
+        writeNumbered(0, ids);
+        assertEquals(1, InfinoNative.indexBatch(TABLE, new String[] { "loaded" }, new String[] { "{\"n\":1}" }, 1).ok());
+        readInStatement.set(false);
+        assertEquals(20, InfinoNative.sources(TABLE, List.of(ids)).size());
+        assertFalse(readInStatement.get());
+    }
+
+    /** Two indices that used one table each numbered its rows from zero: a page of more hits than one statement reads has every source. */
+    public void testAPageOfMoreHitsThanAStatementReadsHasEverySource() {
+        String[][] ids = IntStream.range(0, 2).mapToObj(g -> IntStream.range(0, 2_100).mapToObj(i -> "g" + g + "-" + i).toArray(String[]::new)).toArray(String[][]::new);
+        emptyTable();
+        writeNumbered(0, ids[0]);
+        writeNumbered(0, ids[1]);
+        List<String> page = Arrays.stream(ids).flatMap(Arrays::stream).toList();
+        assertEquals(page.size(), InfinoNative.sources(TABLE, page).size());
+    }
+
+    /** An id with a character no statement can hold is looked up, and keeps no other hit from its source. */
+    public void testAnIdNoStatementCanHold() {
+        String[] ids = IntStream.range(0, 12).mapToObj(i -> i == 3 ? "a\0b" : "n" + i).toArray(String[]::new);
+        emptyTable();
+        writeNumbered(0, ids);
+        assertEquals(InfinoNative.lookedUpSources(TABLE, List.of(ids)), InfinoNative.sources(TABLE, List.of(ids)));
+    }
+
     /** A page none of whose hits the merge keeps reads no source. */
     public void testAPageWithNoKeptHitReadsNoSource() {
         SearchSourceBuilder source = sortedBySourceId();
@@ -243,13 +336,15 @@ public class InfinoSearchFillTests extends OpenSearchTestCase {
     private InfinoLib recording(InfinoLib real) {
         InvocationHandler handler = (Object proxy, Method method, Object[] args) -> {
             if ("infino_get_many".equals(method.getName())) {
-                lookups.add(new ArrayList<>(Arrays.asList((String[]) args[2]).subList(0, (Integer) args[3])));
-                if (deleteBeforeNextLookup.compareAndSet(true, false)) {
-                    String table = (String) args[1];
-                    assertEquals(0, InfinoNative.deleteOsids(table, new String[] { ((String[]) args[2])[0] }, 1));
-                }
+                lookedUp((String) args[1], Arrays.asList((String[]) args[2]).subList(0, (Integer) args[3]));
             } else if (method.getName().startsWith("infino_sql") && args.length > 1 && args[1] instanceof String sql) {
-                statements.add(sql);
+                Matcher read = SOURCES_READ.matcher(sql);
+                if (read.find()) {
+                    readInStatement.set(true);
+                    lookedUp(read.group(1), Arrays.stream(read.group(2).split(", ")).map(id -> id.replace("'", "")).toList());
+                } else {
+                    statements.add(sql);
+                }
             }
             try {
                 return method.invoke(real, args);
@@ -258,6 +353,13 @@ public class InfinoSearchFillTests extends OpenSearchTestCase {
             }
         };
         return (InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, handler);
+    }
+
+    private void lookedUp(String table, List<String> ids) {
+        lookups.add(new ArrayList<>(ids));
+        if (deleteBeforeNextLookup.compareAndSet(true, false)) {
+            assertEquals(0, InfinoNative.deleteOsids(table, new String[] { ids.get(0) }, 1));
+        }
     }
 
     /** The statements that read a copy_to target's indexed values, as the bridge ran them. */
