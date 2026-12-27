@@ -4814,22 +4814,14 @@ public class InfinoAggregationProcessor {
 
         /**
          * A condition that every row in the buckets keyed {@code keys} meets, from the least key to the most, and maybe rows of
-         * buckets between or beside them. A number is compared itself where it can be, so its rounding is worked out only once a row.
+         * buckets between them.
          */
         String rowsAround(List<Object> keys) {
             List<Object> present = keys.stream().filter(Objects::nonNull).sorted(Comparator.comparing(key -> sortKey(keyKind, key))).toList();
             if (present.isEmpty()) {
                 return rowPredicate(null);
             }
-            Object first = present.get(0);
-            Object last = present.get(present.size() - 1);
-            String around;
-            if (hist != null && !source.multi()) {
-                String number = histNumber(source, "(" + source.expr() + ")");
-                around = "(" + number + " >= " + (asDouble(first, 0.0) - hist.interval()) + " AND " + number + " <= " + (asDouble(last, 0.0) + 2 * hist.interval()) + ")";
-            } else {
-                around = rowsBetween(first, last);
-            }
+            String around = rowsBetween(present.get(0), present.get(present.size() - 1));
             return present.size() == keys.size() ? around : "(" + rowPredicate(null) + " OR " + around + ")";
         }
 
@@ -9006,7 +8998,11 @@ public class InfinoAggregationProcessor {
                     } catch (MultiBucketConsumerService.TooManyBucketsException e) {
                         // Groups under buckets that were not kept do not count: read again without them, where a statement can name the buckets.
                         String exact = kept == null ? "" : " AND " + tupleRestriction(chain, kept, i, true, null, null);
-                        if (exact.equals(restriction.get()) || connectives(where + exact + cut) >= InfinoNative.MAX_CONNECTIVES) {
+                        boolean named = connectives(where + exact + cut) < InfinoNative.MAX_CONNECTIVES;
+                        if (start > 0 && !named) {
+                            throw new Unsupported("aggregation [" + level.name() + "] is under too many buckets to count its own among them");
+                        }
+                        if (!named || exact.equals(restriction.get())) {
                             throw e;
                         }
                         rows = boundedByMaxBuckets(levelInner(chain, i, from, where, exact + cut, !level.metrics.isEmpty()), aliases, InfinoSearch.maxBuckets());
@@ -9141,7 +9137,6 @@ public class InfinoAggregationProcessor {
     /** Whether {@code e} refuses a statement over many buckets, each of which may still be read on its own. */
     private static boolean refusedTogether(RuntimeException e) {
         return e instanceof Unsupported
-            || e instanceof MultiBucketConsumerService.TooManyBucketsException
             || e instanceof InfinoNative.InfinoException refused && InfinoNative.isTooManyConnectives(refused);
     }
 

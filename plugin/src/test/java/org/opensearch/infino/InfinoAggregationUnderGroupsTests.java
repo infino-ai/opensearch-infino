@@ -585,6 +585,23 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
         }
     }
 
+    /** A search that passes the limit of buckets is refused by the same statements however many buckets it nests under. */
+    public void testALimitPassedIsNotReadAgainForEachBucket() {
+        List<Integer> ran = new ArrayList<>();
+        for (String field : List.of("few", "many")) {
+            InfinoSqlStatements statements = new InfinoSqlStatements();
+            AggregationBuilder level = AggregationBuilders.terms("level").field(field).size(MANY).subAggregation(
+                AggregationBuilders.filter("all", QueryBuilders.rangeQuery("n").gte(0)).subAggregation(AggregationBuilders.histogram("n").field("n").interval(1).minDocCount(1))
+            );
+            withStatements(statements, () -> withMaxBuckets(
+                MANY * 2,
+                () -> expectThrows(MultiBucketConsumerService.TooManyBucketsException.class, () -> search(QueryBuilders.rangeQuery("n").gte(0), level))
+            ));
+            ran.add(statements.sql.size());
+        }
+        assertEquals(ran.get(0), ran.get(1));
+    }
+
     /** What is under the few buckets kept is right when the groups of the others alone pass the most a statement reads, whatever dates they are at. */
     public void testBucketsKeptAmongManyOthers() {
         String table = "under_groups_pairs";
