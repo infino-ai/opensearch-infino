@@ -3799,23 +3799,6 @@ public class InfinoAggregationProcessor {
             this.hist = hist;
             this.filtering = filtering;
             this.within = within;
-            // A level's top hits are a window over the documents partitioned by its key,
-            // which a document with several values would stand in once per value.
-            if (source.multi() && !leaves.hits().isEmpty()) {
-                throw new Unsupported("top hits under aggregation [" + b.getName() + "], which buckets " + source.label() + ", a field documents give several values, are not served");
-            }
-            // A nested level's top hits are partitioned by this level's key too,
-            // over the documents themselves, where a script's values have no column.
-            if (source.multi() && source.values().derived()) {
-                for (BucketSpec c = child; c instanceof Grouped g; c = g.child) {
-                    if (!g.hits.isEmpty()) {
-                        throw new Unsupported(
-                            "top hits under aggregation [" + g.name() + "], nested under [" + b.getName() + "], which buckets each value " + source.label()
-                                + " returns, are not served"
-                        );
-                    }
-                }
-            }
         }
 
         /**
@@ -10625,7 +10608,8 @@ public class InfinoAggregationProcessor {
      * The top hits of every bucket level {@code i} kept: one window statement
      * per top_hits, the window partitioned by the level's keys over the rows
      * of the kept buckets, the first {@code from + size} of each bucket in the
-     * request's order. Keyed by the bucket's key tuple, one row list per
+     * request's order. A document stands in the bucket of each value it gives
+     * a level's field. Keyed by the bucket's key tuple, one row list per
      * top_hits in spec order.
      */
     private static Map<String, List<List<Map<String, Object>>>> levelHits(List<Grouped> chain, int i, List<List<Object>> kept, String from, String where) {
@@ -10638,11 +10622,11 @@ public class InfinoAggregationProcessor {
             throw new Unsupported("aggregation [" + level.hits.get(0).name() + "] would run under " + kept.size() + " buckets; at most " + MAX_PARENT_TUPLES + " are served");
         }
         List<String> keyExprs = new ArrayList<>();
-        List<String> keyCols = new ArrayList<>();
+        List<String> keyCols = levelKeyCols(chain, i);
+        List<Source> multi = levelMultiKeys(chain, i);
         List<String> aliases = new ArrayList<>();
         for (int j = 0; j <= i; j++) {
             keyExprs.add(chain.get(j).keyExpr);
-            keyCols.add(chain.get(j).keyExpr + " AS k" + j);
             aliases.add("k" + j);
         }
         String restriction = bucketsRestriction(chain, kept, i + 1);
@@ -10654,8 +10638,11 @@ public class InfinoAggregationProcessor {
             cols.add(InfinoQueryTranslator.OSID);
             cols.add(InfinoQueryTranslator.SOURCE);
             cols.addAll(th.rowColumns());
+            if (!keysAreValues(keyCols, th.order() + ", " + String.join(", ", cols), multi)) {
+                throw new Unsupported("top hits [" + th.name() + "] are not served under a level that rounds a field documents give several values, nor sorted by that field");
+            }
             String sql = "SELECT " + String.join(", ", cols) + " FROM (SELECT t.*, " + String.join(", ", keyCols) + ", ROW_NUMBER() OVER (PARTITION BY "
-                + String.join(", ", keyExprs) + " ORDER BY " + th.order() + ") AS hit_rank FROM " + aliased(from, "t") + " WHERE (" + where + ") AND " + restriction
+                + String.join(", ", keyExprs) + " ORDER BY " + th.order() + ") AS hit_rank FROM " + aliased(multi.isEmpty() ? from : valuesRelation(from, multi, true), "t") + " WHERE (" + where + ") AND " + restriction
                 + ") WHERE hit_rank <= " + th.fetch() + " ORDER BY " + String.join(", ", aliases) + ", hit_rank";
             for (Map<String, Object> row : sqlRows(sql)) {
                 List<Object> tuple = new ArrayList<>();
