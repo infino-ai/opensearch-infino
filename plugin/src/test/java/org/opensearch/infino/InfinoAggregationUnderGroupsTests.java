@@ -710,6 +710,25 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
         );
     }
 
+    /** A range too wide to bucket refuses the search only from a bucket the answer keeps, under a field of one value and of several. */
+    public void testARangeTooWideInABucketLeftOutIsNotRefused() {
+        List<AggregationBuilder> levels = Stream.of("few", "tag").flatMap(field -> {
+            Supplier<TermsAggregationBuilder> level = () -> AggregationBuilders.terms("level").field(field).size(FEW).shardSize(FEW);
+            Supplier<AggregationBuilder> spans = () -> AggregationBuilders.histogram("spans").field("span").interval(1).minDocCount(1);
+            AggregationBuilder low = AggregationBuilders.filter("low", QueryBuilders.rangeQuery("n").lt(50)).subAggregation(spans.get());
+            return Stream.<AggregationBuilder>of(level.get().subAggregation(spans.get()), level.get().subAggregation(low));
+        }).toList();
+        Supplier<List<List<String>>> kept = () -> levels.stream().map(level -> search(QueryBuilders.matchAllQuery(), level).<Terms>get("level").getBuckets().stream()
+            .map(bucket -> bucket.getKeyAsString() + shown(bucket.getAggregations())).toList()).toList();
+        List<List<String>> without = kept.get();
+        String wide = "{\"few\":99,\"tag\":[\"rare\",\"rarer\"],\"n\":1,\"span\":{\"gte\":0,\"lte\":2000000}}";
+        assertEquals(1, InfinoNative.indexBatch(TABLE, new String[] { "wide" }, new String[] { wide }, 1).ok());
+        assertEquals(without, kept.get());
+        for (AggregationBuilder level : levels) {
+            expectThrows(InfinoAggregationProcessor.Unsupported.class, () -> search(QueryBuilders.termQuery("few", 99), level));
+        }
+    }
+
     /** Each hour keeps the one user no other hour keeps, and what is read under it is that user's alone, not every kept user's of the hour. */
     public void testOnlyTheRowsOfTheBucketsKeptAreRead() {
         String table = "under_groups_kept_only";

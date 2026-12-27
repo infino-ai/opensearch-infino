@@ -1957,7 +1957,7 @@ public class InfinoAggregationProcessor {
      * A subquery naming an outer column unquoted would find no such column
      * in the narrowed layer, or bind to its own. A correlated
      * {@code EXISTS} (a terms query on a range field with
-     * more than 16 values) is the one kind that reads
+     * more than 16 values, or a list of kept buckets) reads
      * the outer row by design, so it reads every column, whatever it names.
      * Null, for the layer to read every column as before, when {@code from}
      * is not one table with known {@code columns}, when a script's list reads
@@ -8837,14 +8837,6 @@ public class InfinoAggregationProcessor {
         long total
     ) {
         BucketSpec leafChild = chain.get(chain.size() - 1).child;
-        for (Grouped level : chain.subList(start, chain.size())) {
-            InfinoRangeField.Samples samples = level.source.multi() ? level.source.values().samples() : null;
-            // A histogram walkedRangeHistogram reads checks its ranges' widths itself, as it reads them.
-            boolean walked = chain.size() == 1 && leafChild == null && walkableRanges(level, from) != null;
-            if (samples != null && !walked) {
-                samples.refuseWide(from, where);
-            }
-        }
 
         List<List<Map<String, Object>>> rowsByLevel = new ArrayList<>();
         List<Map<List<String>, List<List<Map<String, Object>>>>> hitsByLevel = new ArrayList<>();
@@ -8897,6 +8889,12 @@ public class InfinoAggregationProcessor {
             Supplier<String> restriction = new CachedSupplier<>(
                 () -> parentBuckets == null ? "" : " AND " + (parentBuckets.isEmpty() ? "FALSE" : bucketsRestriction(chain, parentBuckets, at, true))
             );
+            InfinoRangeField.Samples samples = level.source.multi() ? level.source.values().samples() : null;
+            // A histogram walkedRangeHistogram reads checks its ranges' widths itself, as it reads them.
+            boolean checksWidths = chain.size() == 1 && leafChild == null && walkableRanges(level, from) != null;
+            if (samples != null && !checksWidths) {
+                refuseWide(samples, levelMultiKeys(chain, i - 1), from, "(" + where + ")" + restriction.get() + cut);
+            }
             // The shards that may fill the level's shard size, all when not known
             // (null): the others keep every group and add no count error. Each table a statement reads costs it time, over a
             // hundred daily indices most of it, so only these are read to find
@@ -10413,6 +10411,17 @@ public class InfinoAggregationProcessor {
             keyCols.add(chain.get(j).keyExpr + " AS k" + j);
         }
         return keyCols;
+    }
+
+    /** {@link InfinoRangeField.Samples#refuseWide} over the rows {@code where} keeps, one for each value of {@code multi}, reading only the columns it names. */
+    private static void refuseWide(InfinoRangeField.Samples samples, List<Source> multi, String from, String where) {
+        if (multi.isEmpty()) {
+            samples.refuseWide(from, where);
+            return;
+        }
+        List<String> ends = samples.columns().stream().map(InfinoQueryTranslator::quoteIdent).toList();
+        List<String> read = readColumns(from, ends, where, multi, tableColumns(from, InfinoNative::cachedColumns));
+        samples.refuseWide(valuesRelation(read == null ? from : narrowed(from, read), multi) + " " + VALUE_ROWS, where);
     }
 
     /** The sources of those keys that read a field some document gives several values. */
