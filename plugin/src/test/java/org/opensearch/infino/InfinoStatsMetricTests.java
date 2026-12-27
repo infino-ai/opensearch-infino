@@ -10,7 +10,9 @@ import org.opensearch.core.index.Index;
 import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.script.Script;
+import org.opensearch.search.DocValueFormat;
 import org.opensearch.search.SearchModule;
+import org.opensearch.search.aggregations.Aggregation;
 import org.opensearch.search.aggregations.AggregationBuilder;
 import org.opensearch.search.aggregations.AggregationBuilders;
 import org.opensearch.search.aggregations.BucketOrder;
@@ -25,25 +27,35 @@ import org.opensearch.search.aggregations.bucket.missing.Missing;
 import org.opensearch.search.aggregations.bucket.terms.Terms;
 import org.opensearch.search.aggregations.metrics.Avg;
 import org.opensearch.search.aggregations.metrics.Cardinality;
+import org.opensearch.search.aggregations.metrics.InternalTDigestPercentileRanks;
 import org.opensearch.search.aggregations.metrics.Max;
 import org.opensearch.search.aggregations.metrics.Min;
+import org.opensearch.search.aggregations.metrics.PercentileRanks;
 import org.opensearch.search.aggregations.metrics.PercentilesConfig;
 import org.opensearch.search.aggregations.metrics.Stats;
 import org.opensearch.search.aggregations.metrics.Sum;
+import org.opensearch.search.aggregations.metrics.TDigestState;
 import org.opensearch.search.aggregations.metrics.ValueCount;
+import org.opensearch.search.aggregations.pipeline.PipelineAggregator;
 import org.opensearch.search.aggregations.support.ValueType;
 import org.opensearch.search.aggregations.support.ValuesSourceAggregationBuilder;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.test.OpenSearchTestCase;
 
+import java.io.IOException;
 import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.stream.Collectors;
+import java.util.stream.DoubleStream;
+import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 /**
  * The {@code stats} metric read through the engine: its count, least,
@@ -84,7 +96,9 @@ public class InfinoStatsMetricTests extends OpenSearchTestCase {
     public void setUp() throws Exception {
         super.setUp();
         // A filter's and a date histogram's results are read back through the plugin's registry, as on a node.
-        InfinoServices.namedWriteableRegistry(new NamedWriteableRegistry(new SearchModule(Settings.EMPTY, List.of()).getNamedWriteables()));
+        List<NamedWriteableRegistry.Entry> read = new ArrayList<>(new SearchModule(Settings.EMPTY, List.of()).getNamedWriteables());
+        read.add(new NamedWriteableRegistry.Entry(InternalAggregation.class, InfinoPercentileRanks.NAME, InfinoPercentileRanks::new));
+        InfinoServices.namedWriteableRegistry(new NamedWriteableRegistry(read));
         for (String t : List.of(TABLE, OTHER)) {
             InfinoNative.dropTable(t);
             InfinoNative.ensureTable(t, MAPPING);
@@ -364,6 +378,73 @@ public class InfinoStatsMetricTests extends OpenSearchTestCase {
             14,
             20
         );
+    }
+
+    /** A value's rank is the rows below it and half of those equal to it, whatever the values are, under a bucket too and when parts are added up. */
+    public void testPercentileRanksAreExact() throws IOException {
+        for (int n = 0; n < 30; n++) {
+            double base = randomFrom(0.0, 109.1875, -5.5, 1048576.0, 1.7e15);
+            double step = randomFrom(0.25, 1.0, 1000.0);
+            int kinds = randomFrom(1, 3, 100);
+            double[][] rows = new double[2][];
+            InternalAggregation[] parts = new InternalAggregation[2];
+            double[] asked = IntStream.range(0, between(1, 12)).mapToDouble(i -> base + step * between(-1, kinds + 1)).toArray();
+            asked[0] = Math.nextUp(base);
+            AggregationBuilder ranks = AggregationBuilders.percentileRanks("r", asked).field("d");
+            for (int p = 0; p < 2; p++) {
+                InfinoNative.dropTable(TABLE);
+                InfinoNative.ensureTable(TABLE, MAPPING);
+                rows[p] = IntStream.range(0, between(1, 300)).mapToDouble(i -> base + step * (randomBoolean() ? 0 : between(0, kinds))).toArray();
+                index(TABLE, Arrays.stream(rows[p]).mapToObj(v -> "{\"g\":\"a\",\"d\":" + v + "}").toList());
+                parts[p] = run(ranks);
+                assertRanks(rows[p], asked, parts[p]);
+                assertRanks(rows[p], asked, ((Terms) run(AggregationBuilders.terms("t").field("g").subAggregation(ranks))).getBuckets().get(0).getAggregations().get("r"));
+                parts[p] = copyWriteable(parts[p], InfinoServices.namedWriteableRegistry(), InfinoPercentileRanks::new);
+            }
+            double[] all = DoubleStream.concat(Arrays.stream(rows[0]), Arrays.stream(rows[1])).toArray();
+            assertRanks(all, asked, parts[0].reduce(List.of(parts), InternalAggregation.ReduceContext.forPartialReduction(null, null, () -> PipelineAggregator.PipelineTree.EMPTY)));
+        }
+    }
+
+    private static void assertRanks(double[] rows, double[] asked, Aggregation ranks) {
+        for (double value : asked) {
+            assertEquals(Arrays.toString(rows) + " at " + value, rank(rows, value), ((PercentileRanks) ranks).percent(value), 1e-9);
+        }
+    }
+
+    /** The two zeros are one value, the largest double has a rank too, and each value of a document counts. */
+    public void testPercentileRanksOfZerosTheLargestDoubleAndSeveralValues() {
+        index(TABLE, List.of("{\"d\":-0.0}", "{\"d\":-0.0}", "{\"d\":0.0}", "{\"d\":0.0}", "{\"d\":3}", "{\"d\":-3}", "{\"n\":[1,2,2]}", "{\"n\":[2,3]}"));
+        for (double zero : new double[] { 0.0, -0.0 }) {
+            PercentileRanks ranks = (PercentileRanks) run(AggregationBuilders.percentileRanks("r", new double[] { zero }).field("d"));
+            assertEquals(50, ranks.percent(zero), 0);
+            assertEquals(50, ranks.percent(-zero), 0);
+        }
+        assertEquals(50, ((PercentileRanks) run(AggregationBuilders.percentileRanks("r", new double[] { 2 }).field("n"))).percent(2), 0);
+        index(OTHER, Stream.concat(Stream.of("1"), Collections.nCopies(4, "" + Double.MAX_VALUE).stream()).map(v -> "{\"d\":" + v + "}").toList());
+        double[] asked = { 1, Double.MAX_VALUE, Double.MAX_VALUE };
+        InfinoSearch.Searched searched = search(new SearchSourceBuilder().size(0).aggregation(AggregationBuilders.percentileRanks("r", asked).field("d")), OTHER);
+        assertTrue(searched.response().toString(), searched.response().toString().contains("\"r\":{\"values\":{\"1.0\":10.0,\"1.7976931348623157E308\":60.0"));
+    }
+
+    /** Stock's own parts merge with the plugin's: one of an empty bucket changes no count, and one with rows leaves the digests to answer. */
+    public void testPercentileRanksMergeWithStocksParts() {
+        index(TABLE, Stream.concat(Stream.of("{\"l\":3}"), Collections.nCopies(9, "{\"l\":5}").stream()).toList());
+        double[] asked = { 5, 7 };
+        InternalAggregation ours = run(AggregationBuilders.percentileRanks("r", asked).field("l"));
+        InternalAggregation.ReduceContext partial = InternalAggregation.ReduceContext.forPartialReduction(null, null, () -> PipelineAggregator.PipelineTree.EMPTY);
+        TDigestState held = new TDigestState(100);
+        InternalAggregation stock = new InternalTDigestPercentileRanks("r", asked, held, true, DocValueFormat.RAW, Map.of());
+        // The last digit is stock's too.
+        assertEquals(55.00000000000001, ((PercentileRanks) ours.reduce(List.of(ours, stock), partial)).percent(5), 0);
+        IntStream.range(0, 30).forEach(i -> held.add(9));
+        for (List<InternalAggregation> parts : List.of(List.of(ours, stock), List.of(stock, ours))) {
+            assertEquals(12.5, ((PercentileRanks) parts.get(0).reduce(parts, partial)).percent(5), 12.5);
+        }
+    }
+
+    private static double rank(double[] rows, double value) {
+        return Arrays.stream(rows).map(v -> v < value ? 1 : v == value ? 0.5 : 0).sum() * 100 / rows.length;
     }
 
     /** Many dates of a group add up exactly: as doubles, their sum would lose milliseconds from about five thousand on. */

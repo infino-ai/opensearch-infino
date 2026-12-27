@@ -97,7 +97,6 @@ import org.opensearch.search.aggregations.metrics.InternalMax;
 import org.opensearch.search.aggregations.metrics.InternalMin;
 import org.opensearch.search.aggregations.metrics.InternalStats;
 import org.opensearch.search.aggregations.metrics.InternalSum;
-import org.opensearch.search.aggregations.metrics.InternalTDigestPercentileRanks;
 import org.opensearch.search.aggregations.metrics.InternalTDigestPercentiles;
 import org.opensearch.search.aggregations.metrics.InternalTopHits;
 import org.opensearch.search.aggregations.metrics.InternalValueCount;
@@ -3026,13 +3025,9 @@ public class InfinoAggregationProcessor {
                     yield String.join(", ", cols);
                 }
                 case PERCENTILE_RANKS -> {
-                    // One exact count of the rows below each value, beside the
-                    // row count and bounds. The digest the value goes into reads
-                    // its rank as that count plus half the value's own row, which
-                    // is how stock's digest over the rows themselves reads it.
                     List<String> cols = new ArrayList<>();
                     for (int i = 0; i < percents.length; i++) {
-                        cols.add("SUM(CASE WHEN " + f + " < " + percents[i] + " THEN 1 ELSE 0 END) AS " + alias + "_r" + i);
+                        cols.add(rankCounts(f, i));
                     }
                     cols.add("MIN(" + f + ") AS " + alias + "_mn");
                     cols.add("MAX(" + f + ") AS " + alias + "_mx");
@@ -3040,6 +3035,14 @@ public class InfinoAggregationProcessor {
                     yield String.join(", ", cols);
                 }
             };
+        }
+
+        /** The rows whose {@code value} is below the {@code i}th value asked about, and those where it equals it; adding 0.0 makes the two zeros one. */
+        String rankCounts(String value, int i) {
+            String number = "(" + value + " + 0.0)";
+            double asked = percents[i] + 0.0;
+            return "SUM(CASE WHEN " + number + " < " + asked + " THEN 1 ELSE 0 END) AS " + alias + "_r" + i + ", SUM(CASE WHEN " + number + " = " + asked
+                + " THEN 1 ELSE 0 END) AS " + alias + "_e" + i;
         }
 
         /** A document's figure {@code what} over this metric's values, where its filter holds when it is under one. */
@@ -3222,21 +3225,17 @@ public class InfinoAggregationProcessor {
             return new InternalTDigestPercentiles(builder.getName(), percents, state, keyed, format, metadataOf(builder));
         }
 
-        /**
-         * The inverse: each requested value goes in as a single-row centroid
-         * past the rows the engine counted below it, so the digest's
-         * cumulative distribution reads the value's rank as those rows plus
-         * half its own, which is what stock's digest over the rows reads.
-         */
+        /** The inverse: the engine's counts of the rows below and at each value asked about, and a digest of those ranks. */
         private InternalAggregation percentileRanks(Map<String, Object> row) {
-            double[] values = percents;
             long count = asLong(row.get(alias + "_c"));
-            double[] ranks = new double[values.length];
-            for (int i = 0; i < values.length; i++) {
-                ranks[i] = count == 0 ? 0.0 : 100.0 * asLong(row.get(alias + "_r" + i)) / count;
+            double[] ranks = new double[percents.length];
+            long[] halfRows = new long[percents.length];
+            for (int i = 0; i < percents.length; i++) {
+                long below = asLong(row.get(alias + "_r" + i));
+                halfRows[i] = 2 * below + asLong(row.get(alias + "_e" + i));
+                ranks[i] = count == 0 ? 0.0 : 100.0 * below / count;
             }
-            TDigestState state = digest(row, ranks, values);
-            return new InternalTDigestPercentileRanks(builder.getName(), values, state, keyed, format, metadataOf(builder));
+            return new InfinoPercentileRanks(builder.getName(), percents, digest(row, ranks, percents), halfRows, count, keyed, format, metadataOf(builder));
         }
 
         /**
@@ -5815,7 +5814,7 @@ public class InfinoAggregationProcessor {
                 cols.add(
                     m.kind == MetricKind.PERCENTILES
                         ? "approx_percentile_cont(" + at + ", " + (m.percents[i] / 100.0) + ") AS " + m.alias + "_p" + i
-                        : "SUM(CASE WHEN " + at + " < " + m.percents[i] + " THEN 1 ELSE 0 END) AS " + m.alias + "_r" + i
+                        : m.rankCounts(at, i)
                 );
             }
             cols.add("MIN(" + at + ") AS " + m.alias + "_mn");
