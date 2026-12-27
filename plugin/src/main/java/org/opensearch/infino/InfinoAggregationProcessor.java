@@ -4797,9 +4797,17 @@ public class InfinoAggregationProcessor {
                 return keyExpr + " IS NULL";
             }
             if (date != null) {
-                return dateBucket(asLong(key), "(" + source.expr() + ")");
+                return rowsBetween(key, key);
             }
             return keyExpr + " = " + keyLiteral(keyKind, key);
+        }
+
+        /** The rows of a histogram's buckets from the one keyed {@code first} to the one keyed {@code last}, read as {@link #rowPredicate} does. */
+        String rowsBetween(Object first, Object last) {
+            if (date != null) {
+                return dateBuckets(asLong(first), asLong(last), "(" + source.expr() + ")");
+            }
+            return "(" + keyExpr + " >= " + keyLiteral(keyKind, first) + " AND " + keyExpr + " <= " + keyLiteral(keyKind, last) + ")";
         }
 
         /**
@@ -4856,7 +4864,7 @@ public class InfinoAggregationProcessor {
             }
             if (date != null) {
                 long start = asLong(key);
-                return source.anyValue(value -> dateBucket(start, value), from, where);
+                return source.anyValue(value -> dateBuckets(start, start, value), from, where);
             }
             if (hist != null) {
                 double low = asDouble(key, 0.0);
@@ -4869,10 +4877,10 @@ public class InfinoAggregationProcessor {
             return source.anyValue(value -> value + " = " + literal, from, where);
         }
 
-        /** A date bucket from {@code start} to the rounding's next value, over the date {@code at}. */
-        private String dateBucket(long start, String at) {
-            long end = date.rounding().prepareForUnknown().nextRoundingValue(start);
-            return "(" + at + " >= " + keyLiteral(KeyKind.DATE, start) + " AND " + at + " < " + keyLiteral(KeyKind.DATE, end) + ")";
+        /** The date buckets from {@code first} to the rounding's next value after {@code last}, over the date {@code at}. */
+        private String dateBuckets(long first, long last, String at) {
+            long end = date.rounding().prepareForUnknown().nextRoundingValue(last);
+            return "(" + at + " >= " + keyLiteral(KeyKind.DATE, first) + " AND " + at + " < " + keyLiteral(KeyKind.DATE, end) + ")";
         }
 
         /** A key of {@code kind}, as a row returned it, as an SQL literal. */
@@ -10984,7 +10992,7 @@ public class InfinoAggregationProcessor {
         return "(" + String.join(" AND ", conditions) + ")";
     }
 
-    /** A condition that the key of each histogram of the first {@code count} levels is between the least and the most one of {@code kept}. */
+    /** A condition that each histogram of the first {@code count} levels is within the buckets it has in {@code kept}, from the least to the most. */
     private static String histogramSpan(List<Grouped> chain, List<List<Object>> kept, int count) {
         StringBuilder span = new StringBuilder();
         for (int j = 0; j < count; j++) {
@@ -10993,10 +11001,8 @@ public class InfinoAggregationProcessor {
                 continue;
             }
             int at = j;
-            Comparator<Object> byKey = Comparator.comparing(key -> sortKey(level.keyKind, key));
-            List<Object> keys = kept.stream().map(bucket -> bucket.get(at)).sorted(byKey).toList();
-            span.append(" AND ").append(level.keyExpr).append(" >= ").append(Grouped.keyLiteral(level.keyKind, keys.get(0)));
-            span.append(" AND ").append(level.keyExpr).append(" <= ").append(Grouped.keyLiteral(level.keyKind, keys.get(keys.size() - 1)));
+            List<Object> keys = kept.stream().map(bucket -> bucket.get(at)).sorted(Comparator.comparing(key -> sortKey(level.keyKind, key))).toList();
+            span.append(" AND ").append(level.rowsBetween(keys.get(0), keys.get(keys.size() - 1)));
         }
         return span.toString();
     }
