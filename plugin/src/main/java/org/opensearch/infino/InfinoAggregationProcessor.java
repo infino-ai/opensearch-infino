@@ -853,6 +853,9 @@ public class InfinoAggregationProcessor {
                 );
             }
         }
+        if (shardPlans.size() > 1) {
+            refuseEmptyTerms(builders, false);
+        }
         // The aggregations read every plan's columns, and _index from the
         // union's own column rather than as the first plan's name.
         Map<String, Column> cols = columnsOver(builders, shardPlans, shardIndices);
@@ -885,6 +888,23 @@ public class InfinoAggregationProcessor {
         cols.put(INDEX_COLUMN, new Column(INDEX_COLUMN, "str", false, false));
         // One answer for the whole index: each terms level at its final size.
         return evaluate(builders, plan, cols, shardTables, from, InfinoQueryTranslator.ALL, predicates, counter, null, false, null);
+    }
+
+    /**
+     * Refuses a terms level at {@code min_doc_count} 0 under other buckets ({@code grouped}): stock lists there the terms of the
+     * indices holding the bucket only, which the indices read as one do not tell. A filter's bucket is in every index, and a
+     * range's only in those mapping its field.
+     */
+    private static void refuseEmptyTerms(Collection<AggregationBuilder> builders, boolean grouped) {
+        for (AggregationBuilder b : builders) {
+            if (grouped && b instanceof TermsAggregationBuilder t && t.minDocCount() == 0) {
+                throw new Unsupported(
+                    "aggregation [" + b.getName() + "] with min_doc_count 0 under another's buckets, with a cardinality or percentiles beside it, over several indices or shards, is not served"
+                );
+            }
+            boolean everywhere = b instanceof FilterAggregationBuilder || b instanceof FiltersAggregationBuilder || b instanceof MissingAggregationBuilder;
+            refuseEmptyTerms(b.getSubAggregations(), grouped || !everywhere);
+        }
     }
 
     /**
@@ -1104,8 +1124,8 @@ public class InfinoAggregationProcessor {
 
     /**
      * Every row of the evaluated index as a relation, which a global bucket
-     * and zero-count terms read whatever the query keeps. Over a union of
-     * several indices, which holds only the query's rows, they are refused.
+     * and zero-count terms read whatever the query keeps. Refused over a union
+     * of several indices, which holds only the query's rows ({@link #everyRow} reads the others).
      */
     private String allRows() {
         if (ownTable == null) {
@@ -1489,11 +1509,10 @@ public class InfinoAggregationProcessor {
         return Source.typed(held.isTimestamp() ? "date_trunc('millisecond', " + value + ")" : value, type);
     }
 
-    /** Every row the request may see of {@code shards} (null for all) of the shards read as one, whatever its query keeps. */
-    private String everyRowOf(Set<Integer> shards) {
+    /** Every row the request may see of the shards read as one, whatever its query keeps. */
+    private String everyRow() {
         List<Plan> every = shardPlans.stream().map(p -> p.searching(new Translation(p.table(), visibleRows(p), null))).toList();
-        List<String> branches = unionBranches(every, shardIndices, shardColumns);
-        return unionOf(IntStream.range(0, branches.size()).filter(s -> shards == null || shards.contains(s)).mapToObj(branches::get).toList());
+        return unionOf(unionBranches(every, shardIndices, shardColumns));
     }
 
     /** {@code branches} ({@link #unionBranches}) read as one relation. */
@@ -9681,7 +9700,7 @@ public class InfinoAggregationProcessor {
         Object keyedTotal = rows.isEmpty() ? 0L : rows.get(0).get("keyed_total");
         List<Map<String, Object>> groups = new ArrayList<>(rows);
         boolean zeros = false;
-        for (Object term : indexTerms(level, inner, level.size, null)) {
+        for (Object term : indexTerms(level, inner, level.size)) {
             Map<String, Object> zero = new HashMap<>();
             zero.put("k0", term);
             zero.put("doc_count", 0L);
@@ -9698,9 +9717,9 @@ public class InfinoAggregationProcessor {
 
     /**
      * The first {@code most} terms of the index the request may see, in the level's key order, less those of {@code inner} (null for
-     * none), over several shards read as one those of {@code shards} (null for all). Terms no row holds tie on every order but the key's, so of those no more than the level's size can reach its cut.
+     * none). Terms no row holds tie on every order but the key's, so of those no more than the level's size can reach its cut.
      */
-    private List<Object> indexTerms(Grouped level, String inner, int most, Set<Integer> shards) {
+    private List<Object> indexTerms(Grouped level, String inner, int most) {
         boolean descending = false;
         for (String term : level.orderTemplate.split(", ")) {
             String[] parts = term.split(" ");
@@ -9711,7 +9730,7 @@ public class InfinoAggregationProcessor {
         }
         // Only the keys: a metric over a field of several values reads figures the plain table lacks.
         String all = ownTable == null
-            ? levelInner(List.of(level), 0, everyRowOf(shards), InfinoQueryTranslator.ALL, "", true, false, level.minDocCount)
+            ? levelInner(List.of(level), 0, everyRow(), InfinoQueryTranslator.ALL, "", true, false, level.minDocCount)
             : levelInner(List.of(level), 0, allRows(), globalWhere(), "", true, false, level.minDocCount);
         String terms = inner == null
             ? "SELECT k0 FROM (" + all + ") terms GROUP BY k0"
@@ -9751,65 +9770,45 @@ public class InfinoAggregationProcessor {
         int requested = ((TermsAggregationBuilder) level.builder).size();
         long buckets = 0;
         List<Map<String, Object>> out = new ArrayList<>();
-        // A stock shard lists its own terms only, under the buckets it holds a document of.
-        for (Map.Entry<Set<Integer>, List<List<Object>>> held : parentsByShards(chain, i, parents, from, where).entrySet()) {
-            int read = 2 * level.size;
-            List<Object> terms = indexTerms(level, null, read, held.getKey());
-            Map<List<String>, Set<String>> heldByFull = new HashMap<>();
-            List<List<Object>> asked = zerosLast || byKey ? List.of() : held.getValue().stream().filter(full).toList();
-            while (!asked.isEmpty()) {
-                heldByFull.putAll(termsHeld(chain, i, terms, asked, from, where));
-                // A bucket holding most of the terms read needs more of them, if the index has more.
-                int known = terms.size();
-                asked = known < read ? List.of() : asked.stream().filter(parent -> known - heldByFull.getOrDefault(tupleKey(parent), Set.of()).size() < level.size).toList();
-                if (!asked.isEmpty()) {
-                    read *= 4;
-                    terms = indexTerms(level, null, read, held.getKey());
-                }
-            }
-            for (List<Object> parent : held.getValue()) {
-                List<Map<String, Object>> groups = byParent.getOrDefault(tupleKey(parent), new ArrayList<>());
-                if (!full.test(parent) || !zerosLast) {
-                    Set<String> shown = new HashSet<>(heldByFull.getOrDefault(tupleKey(parent), Set.of()));
-                    groups.forEach(row -> shown.add(keyString(row.get(key))));
-                    Object keyedTotal = groups.isEmpty() ? 0L : groups.get(0).get("keyed_total");
-                    terms.stream().filter(term -> !shown.contains(keyString(term))).limit(level.size).toList().forEach(term -> {
-                        Map<String, Object> zero = new HashMap<>();
-                        for (int j = 0; j < i; j++) {
-                            zero.put("k" + j, parent.get(j));
-                        }
-                        zero.put(key, term);
-                        zero.put("doc_count", 0L);
-                        zero.put("keyed_total", keyedTotal);
-                        groups.add(zero);
-                    });
-                    sortTerms(order, level.keyKind, key, groups);
-                }
-                out.addAll(groups.size() <= level.size ? groups : groups.subList(0, level.size));
-                // The reduce keeps, and counts, no more than the size asked for.
-                buckets += Math.min(groups.size(), requested);
-                if (buckets > InfinoSearch.maxBuckets()) {
-                    refuseBuckets(InfinoSearch.maxBuckets(), buckets);
-                }
+        int read = 2 * level.size;
+        List<Object> terms = indexTerms(level, null, read);
+        Map<List<String>, Set<String>> heldByFull = new HashMap<>();
+        List<List<Object>> asked = zerosLast || byKey ? List.of() : parents.stream().filter(full).toList();
+        while (!asked.isEmpty()) {
+            heldByFull.putAll(termsHeld(chain, i, terms, asked, from, where));
+            // A bucket holding most of the terms read needs more of them, if the index has more.
+            int known = terms.size();
+            asked = known < read ? List.of() : asked.stream().filter(parent -> known - heldByFull.getOrDefault(tupleKey(parent), Set.of()).size() < level.size).toList();
+            if (!asked.isEmpty()) {
+                read *= 4;
+                terms = indexTerms(level, null, read);
             }
         }
-        return out;
-    }
-
-    /** {@code parents} by the shards read as one that hold a document of them; all under null over one table. */
-    private Map<Set<Integer>, List<List<Object>>> parentsByShards(List<Grouped> chain, int i, List<List<Object>> parents, String from, String where) {
-        Map<Set<Integer>, List<List<Object>>> out = new HashMap<>();
-        if (ownTable != null) {
-            out.put(null, parents);
-            return out;
+        for (List<Object> parent : parents) {
+            List<Map<String, Object>> groups = byParent.getOrDefault(tupleKey(parent), new ArrayList<>());
+            if (!full.test(parent) || !zerosLast) {
+                Set<String> shown = new HashSet<>(heldByFull.getOrDefault(tupleKey(parent), Set.of()));
+                groups.forEach(row -> shown.add(keyString(row.get(key))));
+                Object keyedTotal = groups.isEmpty() ? 0L : groups.get(0).get("keyed_total");
+                terms.stream().filter(term -> !shown.contains(keyString(term))).limit(level.size).toList().forEach(term -> {
+                    Map<String, Object> zero = new HashMap<>();
+                    for (int j = 0; j < i; j++) {
+                        zero.put("k" + j, parent.get(j));
+                    }
+                    zero.put(key, term);
+                    zero.put("doc_count", 0L);
+                    zero.put("keyed_total", keyedTotal);
+                    groups.add(zero);
+                });
+                sortTerms(order, level.keyKind, key, groups);
+            }
+            out.addAll(groups.size() <= level.size ? groups : groups.subList(0, level.size));
+            // The reduce keeps, and counts, no more than the size asked for.
+            buckets += Math.min(groups.size(), requested);
+            if (buckets > InfinoSearch.maxBuckets()) {
+                refuseBuckets(InfinoSearch.maxBuckets(), buckets);
+            }
         }
-        List<String> keyCols = levelKeyCols(chain, i - 1);
-        keyCols.add(quoteIdent(SHARD_COLUMN) + " AS k" + i);
-        Map<List<String>, Set<Integer>> holding = new HashMap<>();
-        for (Map<String, Object> row : sqlRows(groupStatement(keyCols, "", from, where + " AND " + bucketsRestriction(chain, parents, i, true), levelMultiKeys(chain, i - 1), ""))) {
-            holding.computeIfAbsent(parentKey(row, i), parent -> new HashSet<>()).add((int) asLong(row.get("k" + i)));
-        }
-        parents.forEach(parent -> out.computeIfAbsent(holding.getOrDefault(tupleKey(parent), Set.of()), shards -> new ArrayList<>()).add(parent));
         return out;
     }
 

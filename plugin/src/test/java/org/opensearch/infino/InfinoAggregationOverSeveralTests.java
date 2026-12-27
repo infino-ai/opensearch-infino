@@ -43,6 +43,7 @@ import org.opensearch.search.aggregations.BucketOrder;
 import org.opensearch.search.aggregations.InternalAggregations;
 import org.opensearch.search.aggregations.MultiBucketConsumerService;
 import org.opensearch.search.aggregations.bucket.MultiBucketsAggregation;
+import org.opensearch.search.aggregations.bucket.filter.Filter;
 import org.opensearch.search.aggregations.bucket.histogram.DateHistogramAggregationBuilder;
 import org.opensearch.search.aggregations.bucket.histogram.DateHistogramInterval;
 import org.opensearch.search.aggregations.bucket.histogram.DoubleBounds;
@@ -1398,7 +1399,7 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
     /** Under a group, the terms no document holds are those of the indices with a document in the group, as a stock shard lists only its own. */
     public void testTermsWithoutARowAreOfTheIndicesHoldingTheGroup() {
         Map<Index, List<String>> rows = new LinkedHashMap<>();
-        rows.put(new Index("over_several_zero_a", "_na_"), List.of("{\"g\":\"x\",\"k\":\"k0\"}", "{\"g\":\"x\",\"k\":\"k5\"}", "{\"g\":\"z\",\"k\":\"k0\"}"));
+        rows.put(new Index("over_several_zero_a", "_na_"), List.of("{\"g\":\"x\",\"k\":\"k0\",\"n\":1}", "{\"g\":\"x\",\"k\":\"k5\"}", "{\"g\":\"z\",\"k\":\"k0\"}"));
         rows.put(new Index("over_several_zero_b", "_na_"), List.of("{\"g\":\"y\",\"k\":\"k1\"}", "{\"g\":\"y\",\"k\":\"k4\"}", "{\"g\":\"z\",\"k\":\"k4\"}"));
         try {
             rows.forEach((index, documents) -> {
@@ -1406,21 +1407,33 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
                 InfinoNative.ensureTable(index.getName(), "{\"properties\":{\"g\":{\"type\":\"keyword\"},\"k\":{\"type\":\"keyword\"}}}");
                 index(index.getName(), documents);
             });
-            // A distinct count has the indices read as one.
-            for (boolean asOne : List.of(false, true)) {
-                TermsAggregationBuilder keys = AggregationBuilders.terms("k").field("k").minDocCount(0);
-                SearchSourceBuilder source = new SearchSourceBuilder().size(0)
-                    .aggregation(AggregationBuilders.terms("g").field("g").order(BucketOrder.key(true)).subAggregation(asOne ? keys.subAggregation(AggregationBuilders.cardinality("c").field("g")) : keys));
-                Terms groups = InfinoSearch.search(List.copyOf(rows.keySet()), Index::getName, index -> InfinoAccess.NONE, source, null, null, null, true, null, System.nanoTime()).response().getAggregations().get("g");
+            TermsAggregationBuilder keys = AggregationBuilders.terms("k").field("k").minDocCount(0);
+            SearchSourceBuilder source = new SearchSourceBuilder().size(0).aggregation(AggregationBuilders.terms("g").field("g").order(BucketOrder.key(true)).subAggregation(keys));
+            Function<SearchSourceBuilder, Aggregations> search = of -> InfinoSearch.search(List.copyOf(rows.keySet()), Index::getName, index -> InfinoAccess.NONE, of, null, null, null, true, null, System.nanoTime()).response().getAggregations();
+            // A minimum is held against the indices' sum, and each index still lists its own terms.
+            for (int minimum : List.of(1, 2)) {
+                ((TermsAggregationBuilder) source.aggregations().getAggregatorFactories().iterator().next()).minDocCount(minimum);
+                Terms groups = search.apply(source).get("g");
                 List<String> found = new ArrayList<>();
                 for (Terms.Bucket group : groups.getBuckets()) {
                     Terms terms = group.getAggregations().get("k");
                     terms.getBuckets().forEach(term -> found.add(group.getKeyAsString() + " " + term.getKeyAsString() + " " + term.getDocCount()));
                 }
                 assertEquals(List.of("x k0 1", "x k5 1", "y k1 1", "y k4 1", "z k0 1", "z k4 1", "z k1 0", "z k5 0"), found);
-                // At the top every index lists its terms, those of the documents the query leaves out too.
-                Terms all = InfinoSearch.search(List.copyOf(rows.keySet()), Index::getName, index -> InfinoAccess.NONE, new SearchSourceBuilder().size(0).query(QueryBuilders.termQuery("g", "z")).aggregation(keys), null, null, null, true, null, System.nanoTime()).response().getAggregations().get("k");
-                assertEquals(List.of("k0 1", "k4 1", "k1 0", "k5 0"), all.getBuckets().stream().map(term -> term.getKeyAsString() + " " + term.getDocCount()).toList());
+            }
+            // A distinct count has the indices read as one, which does not tell those of a group, nor those that map a range's field.
+            keys.subAggregation(AggregationBuilders.cardinality("c").field("g"));
+            SearchSourceBuilder ranged = new SearchSourceBuilder().size(0).aggregation(AggregationBuilders.range("r").field("n").addUnboundedTo(3).subAggregation(keys));
+            for (SearchSourceBuilder grouped : List.of(source, ranged)) {
+                Exception refused = expectThrows(InfinoAggregationProcessor.Unsupported.class, () -> search.apply(grouped));
+                assertTrue(refused.getMessage(), refused.getMessage().contains("aggregation [k] with min_doc_count 0 under another's buckets"));
+            }
+            // At the top, and in a filter there, every index lists its terms, those of the documents the query leaves out too.
+            SearchSourceBuilder top = new SearchSourceBuilder().size(0).query(QueryBuilders.termQuery("g", "z")).aggregation(keys);
+            top.aggregation(AggregationBuilders.filter("f", QueryBuilders.termQuery("g", "z")).subAggregation(keys));
+            Aggregations answer = search.apply(top);
+            for (Aggregations level : List.of(answer, answer.<Filter>get("f").getAggregations())) {
+                assertEquals(List.of("k0 1", "k4 1", "k1 0", "k5 0"), level.<Terms>get("k").getBuckets().stream().map(term -> term.getKeyAsString() + " " + term.getDocCount()).toList());
             }
         } finally {
             rows.keySet().forEach(index -> InfinoNative.dropTable(index.getName()));
