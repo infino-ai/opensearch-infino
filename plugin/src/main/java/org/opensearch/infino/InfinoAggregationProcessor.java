@@ -4876,7 +4876,9 @@ public class InfinoAggregationProcessor {
                 }, from, where);
             }
             String literal = keyLiteral(keyKind, key);
-            return source.anyValue(value -> value + " = " + literal, from, where);
+            // A composite keys an address by its order, so each value is keyed before the comparison.
+            boolean ordered = keyExpr.equals("(" + InfinoIp.key(source.expr()) + ")");
+            return source.anyValue(value -> (ordered ? InfinoIp.key(value) : value) + " = " + literal, from, where);
         }
 
         /** The date buckets from {@code first} to the rounding's next value after {@code last}, over the date {@code at}. */
@@ -5494,6 +5496,16 @@ public class InfinoAggregationProcessor {
         boolean nullsFirst() {
             return missingOrder == MissingOrder.FIRST || (missingOrder == MissingOrder.DEFAULT && !desc);
         }
+
+        /**
+         * This source as a level of {@code composite}, for what is under its buckets to be read together. A bucket is named by its
+         * key, but dates and doubles are read by the range they span, as a histogram's are, unless a missing key is a bucket too.
+         */
+        Grouped level(AggregationBuilder composite) {
+            boolean named = missingBucket || keyKind != KeyKind.DATE && keyKind != KeyKind.DOUBLE;
+            DateKey date = rounding == null ? null : new DateKey(rounding, null, false, 0);
+            return new Grouped(composite, Leaves.NONE, null, source, keyExpr, keyKind, named, Integer.MAX_VALUE, 1, "{key} ASC", format, date, null, null, null);
+        }
     }
 
     /**
@@ -5619,7 +5631,7 @@ public class InfinoAggregationProcessor {
                 DocValueFormat format = kind == KeyKind.DATE && s.format() != null
                     ? Grouped.dateFormat(s.format(), c, ZoneOffset.UTC)
                     : kind == KeyKind.BOOL ? DocValueFormat.BOOLEAN : DocValueFormat.RAW;
-                return new CompositeSource(s.name(), c, "(" + c.expr() + ")", kind, format, desc, s.missingBucket(), missing, null);
+                return new CompositeSource(s.name(), c, c.expr(), kind, format, desc, s.missingBucket(), missing, null);
             }
             if (s instanceof DateHistogramValuesSourceBuilder dh) {
                 ZoneId tz = dh.timeZone() == null ? ZoneOffset.UTC : dh.timeZone();
@@ -6481,14 +6493,38 @@ public class InfinoAggregationProcessor {
         if (rows == null) {
             rows = groupedCompositeRows(c, from, where);
         }
+        int n = c.sources.size();
+        List<Grouped> levels = c.sources.stream().map(s -> s.level(c.builder)).toList();
+        List<List<Object>> kept = keyTuples(rows, n - 1);
         List<List<InternalAggregation>> topHits = new ArrayList<>();
         List<List<InternalAggregation>> nested = new ArrayList<>();
-        for (Map<String, Object> row : rows) {
+        if (kept.isEmpty()) {
+            return c.build(rows, topHits, nested);
+        }
+        // The buckets of a page are next to each other, so only the rows between them are read.
+        String page = "(" + where + ")" + histogramSpan(levels, kept, n);
+        Map<List<String>, List<List<Map<String, Object>>>> hits = null;
+        try {
+            readHistograms(c.metrics, rows, levelKeyCols(levels, n - 1), from, page + " AND " + bucketsRestriction(levels, kept, n), levelMultiKeys(levels, n - 1));
+            hits = levelHits(levels, n - 1, c.hits, kept, from, page);
+        } catch (RuntimeException e) {
+            if (!refusedTogether(e)) {
+                throw e;
+            }
+        }
+        var under = c.child == null ? null : childrenUnder(c.child, new Parents(levels, kept, ""), from, page);
+        for (int i = 0; i < rows.size(); i++) {
+            Map<String, Object> row = rows.get(i);
+            List<Object> keys = kept.get(i);
             long docCount = asLong(row.get("doc_count"));
-            String bucket = "(" + where + ") AND " + bucketRestriction(c, row);
-            readHistograms(c.metrics, List.of(row), List.of(), from, bucket, List.of());
-            topHits.add(bucketHits(c, from, bucket, docCount));
-            nested.add(evalChildren(c.child, from, bucket, docCount));
+            if (hits == null) {
+                String bucket = "(" + where + ") AND " + tupleRestriction(levels, List.of(keys), n, false, from, where);
+                readHistograms(c.metrics, List.of(row), List.of(), from, bucket, List.of());
+                topHits.add(bucketHits(c, from, bucket, docCount));
+            } else {
+                topHits.add(builtHits(c.hits, hits.get(tupleKey(keys)), docCount));
+            }
+            nested.add(under == null ? List.of() : under.apply(keys, docCount));
         }
         return c.build(rows, topHits, nested);
     }
@@ -8759,31 +8795,6 @@ public class InfinoAggregationProcessor {
     }
 
     /**
-     * {@code (k0 = a AND k1 = b ...)} over a composite's key expressions, for
-     * one of its buckets: the documents its nested aggregations read. A
-     * terms source over a field some document gives several values holds a
-     * document any of whose values is the key ({@link Composite#source}
-     * serves only terms over such a field).
-     */
-    private static String bucketRestriction(Composite c, Map<String, Object> row) {
-        List<String> ands = new ArrayList<>();
-        for (int i = 0; i < c.sources.size(); i++) {
-            CompositeSource s = c.sources.get(i);
-            Object key = row.get("k" + i);
-            Source source = s.source();
-            if (source.multi()) {
-                String literal = key == null ? null : Grouped.keyLiteral(s.keyKind(), key);
-                // An address's bucket holds its key, so each value is keyed before the comparison.
-                boolean ip = s.keyKind() == KeyKind.IP;
-                ands.add(literal == null ? source.noValue() : source.anyValue(value -> (ip ? InfinoIp.key(value) : value) + " = " + literal));
-                continue;
-            }
-            ands.add(key == null ? s.keyExpr() + " IS NULL" : s.keyExpr() + " = " + Grouped.keyLiteral(s.keyKind(), key));
-        }
-        return "(" + String.join(" AND ", ands) + ")";
-    }
-
-    /**
      * Evaluate a chain of grouped levels: one GROUP BY per depth over all keys
      * above it, each level restricted to the buckets its parent kept, then
      * fold the rows into nested buckets. A level's top hits are one window
@@ -9040,7 +9051,7 @@ public class InfinoAggregationProcessor {
         BiFunction<List<Object>, Long, List<InternalAggregation>> under;
         if (leafChild == null || kept.isEmpty()) {
             under = null;
-        } else if (cutByBucket.isEmpty() && kept.size() > 1) {
+        } else if (cutByBucket.isEmpty()) {
             under = childrenUnder(leafChild, new Parents(chain, kept, leafCut), from, where);
         } else {
             under = (keys, count) -> evalChildren(
@@ -9065,7 +9076,8 @@ public class InfinoAggregationProcessor {
     private BiFunction<List<Object>, Long, List<InternalAggregation>> childrenUnder(BucketSpec child, Parents parents, String from, String where) {
         List<BiFunction<List<Object>, Long, InternalAggregation>> each = new ArrayList<>();
         for (BucketSpec c : child instanceof Siblings s ? s.children : List.of(child)) {
-            BiFunction<List<Object>, Long, InternalAggregation> together = aggregationUnder(c, parents, from, where);
+            // A single bucket is read as one of its own, which can count from the index.
+            BiFunction<List<Object>, Long, InternalAggregation> together = parents.kept.size() == 1 ? null : aggregationUnder(c, parents, from, where);
             String kept = where + parents.cut;
             each.add(
                 together != null
@@ -9096,14 +9108,19 @@ public class InfinoAggregationProcessor {
             List<Grouped> chain = new ArrayList<>(parents.chain);
             chain.addAll(levels);
             return readChain(chain, parents.chain.size(), parents.kept, from, where, parents.cut, 0);
-        } catch (Unsupported | MultiBucketConsumerService.TooManyBucketsException e) {
-            return null;
-        } catch (InfinoNative.InfinoException e) {
-            if (InfinoNative.isTooManyConnectives(e)) {
+        } catch (RuntimeException e) {
+            if (refusedTogether(e)) {
                 return null;
             }
             throw e;
         }
+    }
+
+    /** Whether {@code e} refuses a statement over many buckets, each of which may still be read on its own. */
+    private static boolean refusedTogether(RuntimeException e) {
+        return e instanceof Unsupported
+            || e instanceof MultiBucketConsumerService.TooManyBucketsException
+            || e instanceof InfinoNative.InfinoException refused && InfinoNative.isTooManyConnectives(refused);
     }
 
     /**

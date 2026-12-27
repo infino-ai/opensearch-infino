@@ -29,6 +29,12 @@ import org.opensearch.search.aggregations.Aggregations;
 import org.opensearch.search.aggregations.BucketOrder;
 import org.opensearch.search.aggregations.MultiBucketConsumerService;
 import org.opensearch.search.aggregations.bucket.MultiBucketsAggregation;
+import org.opensearch.search.aggregations.bucket.composite.CompositeAggregation;
+import org.opensearch.search.aggregations.bucket.composite.CompositeAggregationBuilder;
+import org.opensearch.search.aggregations.bucket.composite.CompositeValuesSourceBuilder;
+import org.opensearch.search.aggregations.bucket.composite.DateHistogramValuesSourceBuilder;
+import org.opensearch.search.aggregations.bucket.composite.HistogramValuesSourceBuilder;
+import org.opensearch.search.aggregations.bucket.composite.TermsValuesSourceBuilder;
 import org.opensearch.search.aggregations.bucket.filter.Filter;
 import org.opensearch.search.aggregations.bucket.filter.FiltersAggregator;
 import org.opensearch.search.aggregations.bucket.histogram.DateHistogramInterval;
@@ -48,6 +54,8 @@ import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.threadpool.TestThreadPool;
 import org.opensearch.threadpool.ThreadPool;
 
+import java.time.Instant;
+import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -55,6 +63,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.function.Function;
 import java.util.function.IntPredicate;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -80,13 +89,13 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
         InfinoNative.dropTable(TABLE);
         InfinoNative.ensureTable(TABLE, "{\"properties\":{\"few\":{\"type\":\"integer\"},\"many\":{\"type\":\"integer\"},\"n\":{\"type\":\"long\"},"
             + "\"tag\":{\"type\":\"keyword\"},\"several\":{\"type\":\"keyword\"},\"message\":{\"type\":\"text\"},\"at\":{\"type\":\"date\"},"
-            + "\"numbers\":{\"type\":\"long\"},\"host\":{\"properties\":{\"Name\":{\"type\":\"keyword\"}}},\"same\":{\"type\":\"keyword\"},\"zero\":{\"type\":\"double\"},\"huge\":{\"type\":\"long\"},\"span\":{\"type\":\"integer_range\"}}}");
+            + "\"numbers\":{\"type\":\"long\"},\"host\":{\"properties\":{\"Name\":{\"type\":\"keyword\"}}},\"same\":{\"type\":\"keyword\"},\"zero\":{\"type\":\"double\"},\"huge\":{\"type\":\"long\"},\"span\":{\"type\":\"integer_range\"},\"ips\":{\"type\":\"ip\"},\"ratio\":{\"type\":\"double\"},\"sometimes\":{\"type\":\"double\"}}}");
         String[] ids = IntStream.range(0, ROWS).mapToObj(Integer::toString).toArray(String[]::new);
         String[] docs = IntStream.range(0, ROWS).mapToObj(i -> "{\"few\":" + i % FEW + ",\"many\":" + i % MANY + ",\"n\":" + i * 7 % 101
             + (i % 11 == 0 ? "" : ",\"tag\":\"t" + i % 13 + "\"") + ",\"several\":[\"s" + i % 3 + "\",\"s" + i % 7 + "\"],\"message\":\"" + (i % 17 == 0 ? "rare word" : "word")
             + "\",\"at\":" + (START + i * 60_000L) + ",\"numbers\":[" + i % 9 + "," + i % 31 + "],\"same\":\"same\""
             + ",\"host\":{\"Name\":\"h" + i % 4 + "\"},\"only list\":[\"o" + i % 2 + "\",\"o" + i % 5 + "\"],\"zero\":" + (i % 3 == 0 ? "-0.0" : i % 3 == 1 ? "0.0" : "1.5")
-            + ",\"huge\":" + HUGE.get(i / 3 % HUGE.size()) + ",\"span\":{\"gte\":" + i % 20 + ",\"lte\":" + (i % 20 + i % 7) + "}}").toArray(String[]::new);
+            + ",\"huge\":" + HUGE.get(i / 3 % HUGE.size()) + ",\"span\":{\"gte\":" + i % 20 + ",\"lte\":" + (i % 20 + i % 7) + "},\"ips\":[\"10.0.0." + i % 5 + "\",\"::" + (i % 3 + 1) + "\"],\"ratio\":" + i % 4 * 0.1 + (i % 3 == 0 ? "" : ",\"sometimes\":" + i % 40) + "}").toArray(String[]::new);
         assertEquals(ROWS, InfinoNative.indexBatch(TABLE, ids, docs, ROWS).ok());
     }
 
@@ -296,6 +305,89 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
             }
         } finally {
             InfinoNative.dropTable(table);
+        }
+    }
+
+    /** A composite's page costs the same statements however many buckets it holds. */
+    public void testTheStatementsOfACompositeDoNotGrowWithItsPage() {
+        Map<String, List<Supplier<AggregationBuilder>>> cases = together();
+        cases.put("an HDR metric and top hits of its own", List.of(
+            () -> AggregationBuilders.percentiles("p").field("n").percentilesConfig(new PercentilesConfig.Hdr()),
+            () -> AggregationBuilders.topHits("top").size(2).sort("at", SortOrder.DESC)
+        ));
+        cases.forEach((name, under) -> {
+            int[] statements = new int[2];
+            for (int i = 0; i < 2; i++) {
+                InfinoSqlStatements ran = new InfinoSqlStatements();
+                AggregationBuilder page = with(new CompositeAggregationBuilder("level", List.of(new TermsValuesSourceBuilder("many").field("many"))).size(i == 0 ? FEW : MANY), under);
+                withStatements(ran, () -> search(QueryBuilders.rangeQuery("n").gte(0), page));
+                statements[i] = ran.sql.size();
+            }
+            assertEquals(name, statements[0], statements[1]);
+        });
+    }
+
+    /** A source of a composite, and the documents of its bucket with a key. */
+    private record Keyed(Supplier<CompositeValuesSourceBuilder<?>> source, Function<Object, QueryBuilder> holds) {}
+
+    /** Each bucket of a composite's pages holds what its aggregations answer over its own documents, whatever its sources are. */
+    public void testEachBucketOfACompositeHoldsWhatItsDocumentsGive() {
+        ZoneId zone = ZoneId.of("America/New_York");
+        Function<Object, QueryBuilder> tagged = key -> key == null ? QueryBuilders.boolQuery().mustNot(QueryBuilders.existsQuery("tag")) : QueryBuilders.termQuery("tag", key);
+        Map<String, Keyed> sources = new LinkedHashMap<>();
+        sources.put("few", new Keyed(() -> new TermsValuesSourceBuilder("few").field("few").order(SortOrder.DESC), key -> QueryBuilders.termQuery("few", key)));
+        sources.put("tag", new Keyed(() -> new TermsValuesSourceBuilder("tag").field("tag"), tagged));
+        sources.put("no tag first", new Keyed(() -> new TermsValuesSourceBuilder("no tag first").field("tag").missingBucket(true), tagged));
+        sources.put("no tag last", new Keyed(() -> new TermsValuesSourceBuilder("no tag last").field("tag").missingBucket(true).order(SortOrder.DESC), tagged));
+        sources.put("several", new Keyed(() -> new TermsValuesSourceBuilder("several").field("several"), key -> QueryBuilders.termQuery("several", key)));
+        sources.put("ips", new Keyed(() -> new TermsValuesSourceBuilder("ips").field("ips"), key -> QueryBuilders.termQuery("ips", key)));
+        sources.put("ratio", new Keyed(() -> new TermsValuesSourceBuilder("ratio").field("ratio"), key -> QueryBuilders.termQuery("ratio", key)));
+        sources.put("tens", new Keyed(() -> new HistogramValuesSourceBuilder("tens").field("n").interval(10), key -> QueryBuilders.rangeQuery("n").gte(key).lt(((Number) key).doubleValue() + 10)));
+        sources.put("tens or none", new Keyed(
+            () -> new HistogramValuesSourceBuilder("tens or none").field("sometimes").interval(10).missingBucket(true),
+            key -> key == null
+                ? QueryBuilders.boolQuery().mustNot(QueryBuilders.existsQuery("sometimes"))
+                : QueryBuilders.rangeQuery("sometimes").gte(key).lt(((Number) key).doubleValue() + 10)
+        ));
+        sources.put("day", new Keyed(
+            () -> new DateHistogramValuesSourceBuilder("day").field("at").calendarInterval(DateHistogramInterval.DAY).timeZone(zone),
+            key -> QueryBuilders.rangeQuery("at").gte(key).lt(Instant.ofEpochMilli((Long) key).atZone(zone).plusDays(1).toInstant().toEpochMilli())
+        ));
+        List<Supplier<AggregationBuilder>> under = new ArrayList<>(List.of(
+            () -> AggregationBuilders.percentiles("p").field("n").percentilesConfig(new PercentilesConfig.Hdr()),
+            () -> AggregationBuilders.topHits("newest").size(2).sort("at", SortOrder.DESC),
+            () -> range().subAggregation(AggregationBuilders.topHits("top").size(1).sort("at", SortOrder.DESC)),
+            () -> filters().subAggregation(AggregationBuilders.avg("avg").field("n")),
+            () -> AggregationBuilders.terms("tags").field("tag").size(3),
+            () -> AggregationBuilders.filter("low", QueryBuilders.rangeQuery("n").lt(50)).subAggregation(AggregationBuilders.terms("several").field("several"))
+        ));
+        List<String> names = new ArrayList<>(sources.keySet());
+        List<List<String>> pages = new ArrayList<>(names.stream().map(List::of).toList());
+        pages.add(List.of("few", "no tag first"));
+        pages.add(List.of("no tag last", "tens"));
+        pages.add(List.of("day", "several"));
+        pages.add(List.of("ips", "ratio", "few"));
+        for (List<String> page : pages) {
+            Map<String, Object> after = null;
+            for (int read = 0; read < 2; read++) {
+                CompositeAggregationBuilder level = new CompositeAggregationBuilder("level", page.stream().<CompositeValuesSourceBuilder<?>>map(name -> sources.get(name).source().get()).toList()).size(6);
+                if (after != null) {
+                    level.aggregateAfter(after);
+                }
+                CompositeAggregation found = search(QueryBuilders.matchAllQuery(), with(level, under)).get("level");
+                for (CompositeAggregation.Bucket bucket : found.getBuckets()) {
+                    var alone = QueryBuilders.boolQuery();
+                    page.forEach(name -> alone.filter(sources.get(name).holds().apply(bucket.getKey().get(name))));
+                    SearchSourceBuilder source = new SearchSourceBuilder().size(0).query(alone).trackTotalHits(true);
+                    under.forEach(a -> source.aggregation(a.get()));
+                    assertEquals(page + " " + bucket.getKey(), shown(aggregations(source)), shown((Aggregations) bucket.getAggregations()));
+                }
+                assertTrue(page + " page " + read, read == 1 || !found.getBuckets().isEmpty());
+                after = found.afterKey();
+                if (after == null) {
+                    break;
+                }
+            }
         }
     }
 
