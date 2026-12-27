@@ -5,7 +5,6 @@
 # numbers is refused: stock keys a script's values as their text. So is one
 # of strings on one path and of dates on another, and so is a
 # list from a value script beside a field, which stock keys as the list's text,
-# and so are top hits under a level nested under a script returning a list,
 # and so is a list read with a value_type other than string. Only an entry
 # that is null itself (an ip doc value a document lacks among them) keys the
 # empty string; another doc value a document lacks keys nothing, as the same
@@ -767,8 +766,8 @@ teardown:
   - match: { aggregations.t.buckets.1.key: b_x }
 
 ---
-"Top hits nested under a script returning a list are refused, not read from the documents":
-  # Stock buckets each value, then g under it, with the documents' hits.
+"Top hits nested under a script returning a list match stock":
+  # Each value is a bucket, then g under it, with the documents' hits.
   - do:
       search:
         index: sl_luc
@@ -780,15 +779,25 @@ teardown:
   - match: { aggregations.t.buckets.1.u.buckets.1.key: b }
   - match: { aggregations.t.buckets.1.u.buckets.1.h.hits.hits.0._id: "3" }
   - do:
-      catch: /top hits under aggregation \[u\], nested under \[t\], which buckets each value script \[\['x', 'y'\]\] returns, are not served/
       search:
         index: sl_px
-        body: { size: 0, aggs: { t: { terms: { script: { source: "['x', 'y']" } }, aggs: { u: { terms: { field: g }, aggs: { h: { top_hits: { size: 1 } } } } } } } }
+        body: { size: 0, aggs: { t: { terms: { script: { source: "['x', 'y']" }, order: { _key: asc } }, aggs: { u: { terms: { field: g, order: { _key: asc } }, aggs: { h: { top_hits: { size: 1, sort: [ { port: { order: desc, missing: _last } } ] } } } } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: x }
+  - match: { aggregations.t.buckets.0.u.buckets.0.key: a }
+  - match: { aggregations.t.buckets.0.u.buckets.0.h.hits.hits.0._id: "1" }
+  - match: { aggregations.t.buckets.1.u.buckets.1.key: b }
+  - match: { aggregations.t.buckets.1.u.buckets.1.h.hits.hits.0._id: "3" }
   - do:
-      catch: /top hits under aggregation \[u\], nested under \[t\], which buckets each value script \[\['x', 'y'\]\] returns, are not served/
       search:
         index: sl_def
-        body: { size: 0, aggs: { t: { terms: { script: { source: "['x', 'y']" } }, aggs: { u: { terms: { field: g }, aggs: { h: { top_hits: { size: 1 } } } } } } } }
+        body: { size: 0, aggs: { t: { terms: { script: { source: "['x', 'y']" }, order: { _key: asc } }, aggs: { u: { terms: { field: g, order: { _key: asc } }, aggs: { h: { top_hits: { size: 1, sort: [ { port: { order: desc, missing: _last } } ] } } } } } } } }
+  - length: { aggregations.t.buckets: 2 }
+  - match: { aggregations.t.buckets.0.key: x }
+  - match: { aggregations.t.buckets.0.u.buckets.0.key: a }
+  - match: { aggregations.t.buckets.0.u.buckets.0.h.hits.hits.0._id: "1" }
+  - match: { aggregations.t.buckets.1.u.buckets.1.key: b }
+  - match: { aggregations.t.buckets.1.u.buckets.1.h.hits.hits.0._id: "3" }
   # Top hits under a filter of each value read the bucket's documents, and are served.
   - do:
       search:
