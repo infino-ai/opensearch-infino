@@ -8,6 +8,7 @@ import org.opensearch.OpenSearchSecurityException;
 import org.opensearch.common.cache.Cache;
 import org.opensearch.common.cache.CacheBuilder;
 import org.opensearch.common.unit.TimeValue;
+import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.core.common.io.stream.StreamInput;
 import org.opensearch.core.common.io.stream.StreamOutput;
 import org.opensearch.core.index.Index;
@@ -18,6 +19,7 @@ import org.opensearch.search.aggregations.InternalAggregations;
 import org.opensearch.search.aggregations.bucket.terms.SignificantTermsAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.TopHitsAggregationBuilder;
 import org.opensearch.search.builder.SearchSourceBuilder;
+import org.opensearch.tasks.Task;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -65,7 +67,7 @@ final class InfinoExactAggregation extends InternalAggregation {
     private static final long MAX_RECORDS = 10_000;
 
     /** What the coordinating node recorded of a search when it routed it. */
-    record Routed(SearchSourceBuilder source, long nowMillis, Map<String, InfinoAccess> access) {}
+    record Routed(Task task, SearchSourceBuilder source, long nowMillis, Map<String, InfinoAccess> access) {}
 
     /** The searches this node routed whose exact aggregations it answers, by the search's id. */
     private static final Cache<String, Routed> ROUTED = CacheBuilder.<String, Routed>builder()
@@ -104,8 +106,8 @@ final class InfinoExactAggregation extends InternalAggregation {
     }
 
     /** Record, on the node routing it, the search {@code request} whose exact aggregations it answers. */
-    static void record(String request, SearchSourceBuilder source, long nowMillis, Map<String, InfinoAccess> access) {
-        ROUTED.put(request, new Routed(source, nowMillis, access));
+    static void record(String request, Task task, SearchSourceBuilder source, long nowMillis, Map<String, InfinoAccess> access) {
+        ROUTED.put(request, new Routed(task, source, nowMillis, access));
     }
 
     /** Forget the record of {@code request}, once its search has answered or failed: its final reduce is done. */
@@ -176,18 +178,18 @@ final class InfinoExactAggregation extends InternalAggregation {
         List<InfinoSearch.Plan> plans = new ArrayList<>(all.size());
         List<Index> indices = new ArrayList<>(all.size());
         List<InfinoAccess> accesses = new ArrayList<>(all.size());
-        for (Part p : all) {
-            // Fail closed: a part of an index the routing node did not record the user's access to is not read.
-            InfinoAccess access = routed.access().get(p.index());
-            if (access == null) {
-                throw InfinoAccess.refused("the access to [" + p.index() + "] was not recorded for the search");
+        try (ThreadContext.StoredContext reading = InfinoServices.readingFor(routed.task()); InfinoRowMemory memory = new InfinoRowMemory()) {
+            for (Part p : all) {
+                // Fail closed: a part of an index the routing node did not record the user's access to is not read.
+                InfinoAccess access = routed.access().get(p.index());
+                if (access == null) {
+                    throw InfinoAccess.refused("the access to [" + p.index() + "] was not recorded for the search");
+                }
+                InfinoSearch.Plan plan = InfinoSearch.plan(p.table(), routed.source(), routed.nowMillis(), access);
+                plans.add(InfinoQueryPhaseSearcher.visibleTo(plan, p.cut(), p.generation()));
+                indices.add(new Index(p.index(), p.indexUuid()));
+                accesses.add(access);
             }
-            InfinoSearch.Plan plan = InfinoSearch.plan(p.table(), routed.source(), routed.nowMillis(), access);
-            plans.add(InfinoQueryPhaseSearcher.visibleTo(plan, p.cut(), p.generation()));
-            indices.add(new Index(p.index(), p.indexUuid()));
-            accesses.add(access);
-        }
-        try (InfinoRowMemory memory = new InfinoRowMemory()) {
             return answers(builder, indices, plans, accesses, null, null, null, memory);
         }
     }

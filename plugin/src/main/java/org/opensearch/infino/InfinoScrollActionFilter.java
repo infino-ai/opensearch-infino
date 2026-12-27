@@ -83,7 +83,7 @@ public class InfinoScrollActionFilter extends InfinoActionFilter {
             @SuppressWarnings("unchecked")
             ActionListener<SearchResponse> cast = (ActionListener<SearchResponse>) listener;
             // The table is read on the search pool, never on the thread that took the request.
-            InfinoServices.fork(ThreadPool.Names.SEARCH, cast::onFailure, () -> page(scroll, cast));
+            InfinoServices.fork(ThreadPool.Names.SEARCH, cast::onFailure, () -> page(task, scroll, cast));
             return;
         }
         if (SearchScrollAction.NAME.equals(action) && request instanceof SearchScrollRequest scroll) {
@@ -202,7 +202,7 @@ public class InfinoScrollActionFilter extends InfinoActionFilter {
     }
 
     /** The next page of a scroll, from each index's cursor. */
-    private void page(SearchScrollRequest request, ActionListener<SearchResponse> listener) {
+    private void page(Task task, SearchScrollRequest request, ActionListener<SearchResponse> listener) {
         long start = System.nanoTime();
         try {
             TimeValue keepAlive = request.scroll() == null ? null : request.scroll().keepAlive();
@@ -228,18 +228,22 @@ public class InfinoScrollActionFilter extends InfinoActionFilter {
                 // take a short page as the last, and an empty one is the end.
                 SearchSourceBuilder round = handed.isEmpty() ? scroll.source : scroll.source.shallowCopy().size(size - handed.size());
                 // A later page carries no aggregations, so no index fails it.
-                Searched out = InfinoSearch.search(
-                    scroll.indices,
-                    tableOf::get,
-                    scroll.access::get,
-                    round,
-                    scroll.after,
-                    total,
-                    scroll.id,
-                    true,
-                    scripts.get(),
-                    start
-                );
+                Searched out;
+                // Hits already read count as handed out, so a page that holds some is read to its end.
+                try (ThreadContext.StoredContext reading = InfinoServices.readingFor(handed.isEmpty() ? task : null)) {
+                    out = InfinoSearch.search(
+                        scroll.indices,
+                        tableOf::get,
+                        scroll.access::get,
+                        round,
+                        scroll.after,
+                        total,
+                        scroll.id,
+                        true,
+                        scripts.get(),
+                        start
+                    );
+                }
                 scroll.after = out.after();
                 SearchHit[] read = out.response().getHits().getHits();
                 SearchHit[] fresh = InfinoScrolls.once(scroll, read, out.ids());

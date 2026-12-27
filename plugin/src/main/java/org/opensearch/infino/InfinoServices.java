@@ -20,6 +20,7 @@ import org.opensearch.common.lifecycle.AbstractLifecycleComponent;
 import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
 import org.opensearch.core.indices.breaker.CircuitBreakerService;
 import org.opensearch.core.indices.breaker.NoneCircuitBreakerService;
+import org.opensearch.core.tasks.TaskCancelledException;
 import org.opensearch.core.xcontent.NamedXContentRegistry;
 import org.opensearch.indices.IndicesService;
 import org.opensearch.ingest.IngestService;
@@ -27,6 +28,8 @@ import org.opensearch.plugins.Plugin;
 import org.opensearch.plugins.PluginsService;
 import org.opensearch.repositories.RepositoriesService;
 import org.opensearch.script.ScriptService;
+import org.opensearch.tasks.CancellableTask;
+import org.opensearch.tasks.Task;
 import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.transport.TransportService;
 
@@ -324,6 +327,28 @@ public final class InfinoServices extends AbstractLifecycleComponent {
     /** The current request's thread context, or null before the services are injected. */
     static ThreadContext threadContext() {
         return threadPool == null ? null : threadPool.getThreadContext();
+    }
+
+    /** The thread context's name for the task of the search it runs. */
+    private static final String SEARCH_TASK = "_infino_search_task";
+
+    /** Until closed, a search's reads on this thread, and on the pools it hands work to, stop once {@code task} is cancelled. */
+    static ThreadContext.StoredContext readingFor(Task task) {
+        ThreadContext context = threadContext();
+        if (context == null) {
+            return () -> {};
+        }
+        ThreadContext.StoredContext before = context.newStoredContext(true, List.of(SEARCH_TASK));
+        context.putTransient(SEARCH_TASK, task);
+        return before;
+    }
+
+    /** Throws when the search this thread reads for has been cancelled, as it is when its client disconnects. */
+    static void refuseCancelled() {
+        ThreadContext context = threadContext();
+        if (context != null && context.getTransient(SEARCH_TASK) instanceof CancellableTask task && task.isCancelled()) {
+            throw new TaskCancelledException("cancelled task with reason: " + task.getReasonCancelled());
+        }
     }
 
     static ScriptService scriptService() {

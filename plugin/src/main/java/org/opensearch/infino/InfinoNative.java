@@ -3622,8 +3622,14 @@ public final class InfinoNative {
 
     // ---- queries ----
 
-    public static String sql(String q) {
+    /** {@link #init} for a read that a search may repeat or that may run long: refused once the search is cancelled. */
+    private static void initSearch() {
+        InfinoServices.refuseCancelled();
         init();
+    }
+
+    public static String sql(String q) {
+        initSearch();
         String out;
         try {
             out = takeOrThrow(lib.infino_sql(connForSql(q), q));
@@ -3722,7 +3728,7 @@ public final class InfinoNative {
 
     /** The rows of {@code q}, or null when their values pass {@code maxBytes}, which are then never handed over. */
     static InfinoRow.Page sqlRowsWithin(String q, int maxBytes) {
-        init();
+        initSearch();
         long[] len = new long[1];
         Pointer p = lib.infino_sql_columns(connForSql(q), q, maxBytes, len);
         long bytes = p == null ? -1 : len[0];
@@ -3766,7 +3772,7 @@ public final class InfinoNative {
      * in one engine call, with no statement to plan.
      */
     public static List<Map<String, Object>> bm25Hits(String n, String c, String q, String mode, int k) {
-        init();
+        initSearch();
         String out = takeOrThrow(lib.infino_bm25(connFor(n), n, c, q, mode, k));
         log.debug("[infino] bm25: {} {} {} k={} -> {} chars", n, c, q, k, out.length());
         return rows(out);
@@ -3782,7 +3788,7 @@ public final class InfinoNative {
      * range index, for the caller to plan the statement.
      */
     public static List<Map<String, Object>> sortedRows(String n, String column, boolean desc, int k, boolean withSource) {
-        init();
+        initSearch();
         String out = takeOrThrow(lib.infino_sorted(connFor(n), n, column, desc ? 1 : 0, k, withSource ? 1 : 0)).trim();
         log.debug("[infino] sorted: {} {} {} k={} -> {} chars", n, column, desc ? "desc" : "asc", k, out.length());
         return out.equals("null") ? null : rows(out);
@@ -3790,7 +3796,7 @@ public final class InfinoNative {
 
     /** Count of rows matching a full-text query ({@code mode} "and" / "or"), without materializing them. */
     public static long count(String n, String c, String q, String mode) {
-        init();
+        initSearch();
         return Long.parseLong(takeOrThrow(lib.infino_count(connFor(n), n, c, q, mode)).trim());
     }
 
@@ -3801,7 +3807,7 @@ public final class InfinoNative {
      * from its range index with no statement, and runs one aggregate otherwise.
      */
     public static long[] countWhere(String n, List<String> predicates) {
-        init();
+        initSearch();
         return longs(takeOrThrow(lib.infino_count_where(connFor(n), n, jsonArray(predicates))));
     }
 
@@ -3816,7 +3822,7 @@ public final class InfinoNative {
      * milliseconds, or the table is attached.
      */
     public static long[] countIntervals(String n, String column, long[] from, long[] until) {
-        init();
+        initSearch();
         StringBuilder intervals = new StringBuilder("[");
         for (int i = 0; i < from.length; i++) {
             intervals.append(i == 0 ? "[" : ",[").append(from[i]).append(',').append(until[i]).append(']');
@@ -3847,7 +3853,7 @@ public final class InfinoNative {
      * read every row it holds.
      */
     public static Long countFromIndex(String n, String predicate) {
-        init();
+        initSearch();
         String out = takeOrThrow(lib.infino_count_from_index(connFor(n), n, predicate)).trim();
         return "null".equals(out) ? null : Long.parseLong(out);
     }
@@ -3861,7 +3867,7 @@ public final class InfinoNative {
      * columns, or with a subquery) or an attached table.
      */
     public static boolean mayMatch(String n, String predicate) {
-        init();
+        initSearch();
         return Boolean.parseBoolean(takeOrThrow(lib.infino_may_match(connFor(n), n, predicate)).trim());
     }
 
@@ -3896,7 +3902,7 @@ public final class InfinoNative {
      * may.
      */
     public static List<Map<String, Object>> valueCounts(String n, String column, int maxRows) {
-        init();
+        initSearch();
         String out = takeOrThrow(lib.infino_value_counts(connFor(n), n, column, maxRows)).trim();
         return out.equals("null") ? null : rows(out);
     }
@@ -3913,7 +3919,7 @@ public final class InfinoNative {
      * analyzer (a table made before it, or a field that is not a keyword).
      */
     public static Map<String, Object> valueCountsTop(String n, String column, int top) {
-        init();
+        initSearch();
         String out = takeOrThrow(lib.infino_value_counts_top(connFor(n), n, column, top)).trim();
         if (out.equals("null")) {
             return null;
@@ -4116,7 +4122,7 @@ public final class InfinoNative {
 
     /** Osids of every row matching a full-text query (unranked), for query-scoped aggs. */
     public static List<String> tokenMatchOsids(String n, String c, String q) {
-        init();
+        initSearch();
         List<String> out = new ArrayList<>();
         for (Map<String, Object> row : rows(takeOrThrow(lib.infino_token_match(connFor(n), n, c, q)))) {
             out.add((String) row.get(InfinoQueryTranslator.OSID));
@@ -4125,12 +4131,12 @@ public final class InfinoNative {
     }
 
     public static String knn(String n, String c, String v, int k) {
-        init();
+        initSearch();
         return takeOrThrow(lib.infino_knn(connFor(n), n, c, v, k));
     }
 
     public static String hybrid(String n, String tc, String tq, String vc, String v, int k) {
-        init();
+        initSearch();
         return takeOrThrow(lib.infino_hybrid(connFor(n), n, tc, tq, vc, v, k));
     }
 }

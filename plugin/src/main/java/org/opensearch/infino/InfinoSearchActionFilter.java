@@ -21,6 +21,7 @@ import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.unit.TimeValue;
+import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.common.xcontent.XContentHelper;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.action.ActionResponse;
@@ -217,7 +218,7 @@ public class InfinoSearchActionFilter extends InfinoActionFilter {
             // through the filter the cluster resolves for it.
             Map<String, QueryBuilder> filters = new HashMap<>();
             Supplier<Set<String>> resolved = InfinoAliasFilter.resolvedOnce(state, names, search.indices());
-            try {
+            try (ThreadContext.StoredContext reading = InfinoServices.readingFor(task)) {
                 for (String name : concrete) {
                     IndexMetadata md = state.metadata().index(name);
                     if (md.getAliases().isEmpty()) {
@@ -260,7 +261,7 @@ public class InfinoSearchActionFilter extends InfinoActionFilter {
                 for (String name : concrete) {
                     access.put(name, InfinoAccess.searching(name).filteredBy(filters.get(name)));
                 }
-                InfinoExactAggregation.record(id, written, now, access);
+                InfinoExactAggregation.record(id, task, written, now, access);
                 // Its final reduce runs before the search answers, so the record
                 // goes once it has: the records held are the searches in flight.
                 answered = ActionListener.runAfter(answered, () -> InfinoExactAggregation.forget(id));
@@ -289,7 +290,7 @@ public class InfinoSearchActionFilter extends InfinoActionFilter {
         }
         long start = System.nanoTime();
         // The table is read on the search pool, never on the thread that took the request.
-        InfinoServices.fork(ThreadPool.Names.SEARCH, listener::onFailure, () -> serve(search, state, names, infino, metadata, start, listener));
+        InfinoServices.fork(ThreadPool.Names.SEARCH, listener::onFailure, () -> serve(task, search, state, names, infino, metadata, start, listener));
     }
 
     /**
@@ -479,6 +480,7 @@ public class InfinoSearchActionFilter extends InfinoActionFilter {
 
     /** Answer a search over proxy-mode indices from their tables. */
     private <Response extends ActionResponse> void serve(
+        Task task,
         SearchRequest search,
         ClusterState state,
         IndexNameExpressionResolver names,
@@ -507,13 +509,15 @@ public class InfinoSearchActionFilter extends InfinoActionFilter {
             List<InfinoAccess> rules = new ArrayList<>();
             List<QueryBuilder> filters = new ArrayList<>();
             Supplier<Set<String>> resolved = InfinoAliasFilter.resolvedOnce(state, names, search.indices());
-            for (int i = 0; i < infino.size(); i++) {
-                Index index = infino.get(i);
-                InfinoAccess own = InfinoAccess.searching(index.getName());
-                QueryBuilder filter = InfinoAliasFilter.of(state, names, metadata.get(i), resolved, tableOf.apply(index), now);
-                rules.add(own);
-                filters.add(filter);
-                access.put(index, own.filteredBy(filter));
+            try (ThreadContext.StoredContext reading = InfinoServices.readingFor(task)) {
+                for (int i = 0; i < infino.size(); i++) {
+                    Index index = infino.get(i);
+                    InfinoAccess own = InfinoAccess.searching(index.getName());
+                    QueryBuilder filter = InfinoAliasFilter.of(state, names, metadata.get(i), resolved, tableOf.apply(index), now);
+                    rules.add(own);
+                    filters.add(filter);
+                    access.put(index, own.filteredBy(filter));
+                }
             }
             // A repeated request is answered from the responses kept for it,
             // as the shard request cache answers it for a Lucene index.
@@ -533,9 +537,12 @@ public class InfinoSearchActionFilter extends InfinoActionFilter {
                     return;
                 }
             }
-            SearchResponse response = search.scroll() == null
-                ? InfinoSearch.search(infino, tableOf, access::get, source, InfinoSearch.allowPartial(search), scripts.get(), start)
-                : InfinoScrollActionFilter.open(search, infino, tableOf, access, source, scripts.get(), start);
+            SearchResponse response;
+            try (ThreadContext.StoredContext reading = InfinoServices.readingFor(task)) {
+                response = search.scroll() == null
+                    ? InfinoSearch.search(infino, tableOf, access::get, source, InfinoSearch.allowPartial(search), scripts.get(), start)
+                    : InfinoScrollActionFilter.open(search, infino, tableOf, access, source, scripts.get(), start);
+            }
             // The hits carry the id the table breaks ties on after the request's own
             // sort values; the client is handed the request's only, as stock hands them.
             InfinoSearch.handOut(response, InfinoSearch.requestedSortValues(source));
