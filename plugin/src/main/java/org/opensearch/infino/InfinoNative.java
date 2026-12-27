@@ -3908,9 +3908,12 @@ public final class InfinoNative {
      * statistics when those count every row exactly, and runs the grouped
      * count otherwise. Null when there are more than {@code maxRows}, or
      * they hold more than the bridge carries across (32 MiB), as long values
-     * may.
+     * may, and for a field named as the count.
      */
     public static List<Map<String, Object>> valueCounts(String n, String column, int maxRows) {
+        if (VALUE_COUNT.equals(column)) {
+            return null;
+        }
         initSearch();
         String out = takeOrThrow(lib.infino_value_counts(connFor(n), n, column, maxRows)).trim();
         return out.equals("null") ? null : rows(out);
@@ -3925,9 +3928,13 @@ public final class InfinoNative {
      * The engine counts a keyword column from its term index, so only
      * {@code top} rows cross however many values it has. Null, for the
      * caller's own statement to run, for a column without the keyword
-     * analyzer (a table made before it, or a field that is not a keyword).
+     * analyzer (a table made before it, or a field that is not a keyword), or one
+     * named as the count.
      */
     public static Map<String, Object> valueCountsTop(String n, String column, int top) {
+        if (VALUE_COUNT.equals(column)) {
+            return null;
+        }
         initSearch();
         String out = takeOrThrow(lib.infino_value_counts_top(connFor(n), n, column, top)).trim();
         if (out.equals("null")) {
