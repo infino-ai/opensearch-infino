@@ -1,0 +1,235 @@
+---
+"Security: a bulk writes only to the indices the caller may write, in either mode":
+  - skip:
+      features: headers
+  - do:
+      indices.create:
+        index: secb-proxy
+        body:
+          settings: { index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { tag: { type: keyword }, secret: { type: keyword }, n: { type: long } } }
+          aliases: { secb-proxy-alias: { is_write_index: true } }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: secb-proxy, _id: "1" }
+          - { tag: x, secret: alpha, n: 1 }
+  - match: { errors: false }
+  # The right to send a bulk says nothing of an item's index: each item of a reader's bulk is
+  # refused, by the index's own name and through its alias, an update that changes nothing too.
+  - do:
+      headers: { Authorization: "Basic YnVsa19yZWFkZXI6YWRtaW4=" }
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: secb-proxy, _id: "2" }
+          - { tag: y, n: 2 }
+          - create: { _index: secb-proxy-alias, _id: "3" }
+          - { tag: y, n: 3 }
+          - update: { _index: secb-proxy, _id: "1" }
+          - { doc: { n: 1 }, _source: true }
+          - delete: { _index: secb-proxy, _id: "1" }
+  - match: { errors: true }
+  - match: { items.0.index.status: 403 }
+  - match: { items.1.create.status: 403 }
+  - match: { items.2.update.status: 403 }
+  - match: { items.3.delete.status: 403 }
+  - do:
+      search:
+        index: secb-proxy
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.0._source.n: 1 }
+  # An update under a field rule is refused, as stock refuses one.
+  - do:
+      headers: { Authorization: "Basic YnVsa19mbHNfdXNlcjphZG1pbg==" }
+      catch: /field|FLS/
+      update:
+        index: secb-proxy
+        id: "1"
+        body: { doc: { n: 5 } }
+  # A caller who may write the index does.
+  - do:
+      headers: { Authorization: "Basic YnVsa193cml0ZXI6YWRtaW4=" }
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: secb-proxy-alias, _id: "4" }
+          - { tag: z, n: 4 }
+          - update: { _index: secb-proxy, _id: "1" }
+          - { doc: { n: 10 } }
+  - match: { errors: false }
+  - do:
+      get:
+        index: secb-proxy
+        id: "1"
+  - match: { _source.n: 10 }
+  - match: { _source.secret: alpha }
+  - do:
+      indices.create:
+        index: secb-shard
+        body:
+          settings: { index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { tag: { type: keyword }, secret: { type: keyword }, n: { type: long } } }
+          aliases: { secb-shard-alias: { is_write_index: true } }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: secb-shard, _id: "1" }
+          - { tag: x, secret: alpha, n: 1 }
+  - match: { errors: false }
+  # The right to send a bulk says nothing of an item's index: each item of a reader's bulk is
+  # refused, by the index's own name and through its alias, an update that changes nothing too.
+  - do:
+      headers: { Authorization: "Basic YnVsa19yZWFkZXI6YWRtaW4=" }
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: secb-shard, _id: "2" }
+          - { tag: y, n: 2 }
+          - create: { _index: secb-shard-alias, _id: "3" }
+          - { tag: y, n: 3 }
+          - update: { _index: secb-shard, _id: "1" }
+          - { doc: { n: 1 }, _source: true }
+          - delete: { _index: secb-shard, _id: "1" }
+  - match: { errors: true }
+  - match: { items.0.index.status: 403 }
+  - match: { items.1.create.status: 403 }
+  - match: { items.2.update.status: 403 }
+  - match: { items.3.delete.status: 403 }
+  - do:
+      search:
+        index: secb-shard
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "1" }
+  - match: { hits.hits.0._source.n: 1 }
+  # An update under a field rule is refused, as stock refuses one.
+  - do:
+      headers: { Authorization: "Basic YnVsa19mbHNfdXNlcjphZG1pbg==" }
+      catch: /field|FLS/
+      update:
+        index: secb-shard
+        id: "1"
+        body: { doc: { n: 5 } }
+  # A caller who may write the index does.
+  - do:
+      headers: { Authorization: "Basic YnVsa193cml0ZXI6YWRtaW4=" }
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: secb-shard-alias, _id: "4" }
+          - { tag: z, n: 4 }
+          - update: { _index: secb-shard, _id: "1" }
+          - { doc: { n: 10 } }
+  - match: { errors: false }
+  - do:
+      get:
+        index: secb-shard
+        id: "1"
+  - match: { _source.n: 10 }
+  - match: { _source.secret: alpha }
+  # One bulk over an index the caller may write and one they may not: only the latter's item is refused.
+  - do:
+      indices.create:
+        index: other-proxy
+        body:
+          settings: { index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+  - do:
+      headers: { Authorization: "Basic YnVsa193cml0ZXI6YWRtaW4=" }
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: other-proxy, _id: "1" }
+          - { n: 1 }
+          - index: { _index: secb-proxy, _id: "5" }
+          - { tag: z, n: 5 }
+  - match: { errors: true }
+  - match: { items.0.index.status: 403 }
+  - match: { items.1.index.status: 201 }
+  - do:
+      count:
+        index: other-proxy
+  - match: { count: 0 }
+  # Under a field rule a write is refused item by item, not as a whole bulk.
+  - do:
+      headers: { Authorization: "Basic YnVsa19mbHNfdXNlcjphZG1pbg==" }
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: secb-proxy, _id: "6" }
+          - { tag: z, n: 6 }
+          - index: { _index: other-proxy, _id: "6" }
+          - { n: 6 }
+  - match: { errors: true }
+  - match: { items.0.index.status: 403 }
+  - match: { items.1.index.status: 403 }
+  - do:
+      count:
+        index: secb-proxy
+  - match: { count: 3 }
+  - do:
+      indices.delete:
+        index: secb-proxy,secb-shard,other-proxy
+
+---
+"Security: a multi-get reads only the indices the caller may read, in either mode":
+  - skip:
+      features: headers
+  - do:
+      indices.create:
+        index: secm-proxy
+        body:
+          settings: { index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { secret: { type: keyword } } }
+          aliases: { secm-proxy-alias: {} }
+  - do:
+      index:
+        index: secm-proxy
+        id: "1"
+        refresh: true
+        body: { secret: alpha }
+  - do:
+      indices.create:
+        index: secm-shard
+        body:
+          settings: { index.infino.mode: shard, number_of_shards: 1, number_of_replicas: 0 }
+          mappings: { properties: { secret: { type: keyword } } }
+          aliases: { secm-shard-alias: {} }
+  - do:
+      index:
+        index: secm-shard
+        id: "1"
+        refresh: true
+        body: { secret: alpha }
+  # A caller who may only write the indices is refused each item, through an alias too.
+  - do:
+      headers: { Authorization: "Basic YnVsa193cml0ZXI6YWRtaW4=" }
+      mget:
+        body:
+          docs:
+            - { _index: secm-proxy, _id: "1" }
+            - { _index: secm-proxy-alias, _id: "1" }
+            - { _index: secm-shard, _id: "1" }
+            - { _index: secm-shard-alias, _id: "1" }
+  - match: { docs.0.error.type: security_exception }
+  - is_false: docs.0._source
+  - match: { docs.1.error.type: security_exception }
+  - is_false: docs.1._source
+  - match: { docs.2.error.type: security_exception }
+  - is_false: docs.2._source
+  - match: { docs.3.error.type: security_exception }
+  - is_false: docs.3._source
+  - do:
+      headers: { Authorization: "Basic YnVsa19yZWFkZXI6YWRtaW4=" }
+      mget:
+        body:
+          docs:
+            - { _index: secm-proxy, _id: "1" }
+            - { _index: secm-shard-alias, _id: "1" }
+  - match: { docs.0._source.secret: alpha }
+  - match: { docs.1._source.secret: alpha }
+  - do:
+      indices.delete:
+        index: secm-proxy,secm-shard

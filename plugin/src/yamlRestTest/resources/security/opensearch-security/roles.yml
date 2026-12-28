@@ -110,3 +110,39 @@ sec_create:
         - "create_index"
         - "read"
         - "indices:admin/mappings/get"
+
+# Reads sec*, and may send a bulk: which says nothing of the indices its items may write.
+sec_bulk_read:
+  reserved: false
+  cluster_permissions:
+    - "cluster_composite_ops"
+  index_permissions:
+    - index_patterns:
+        - "sec*"
+      allowed_actions:
+        - "read"
+
+# Writes sec*, and may send a multi-get: which says nothing of the indices its items may read.
+sec_bulk_write:
+  reserved: false
+  cluster_permissions:
+    - "cluster_composite_ops"
+  index_permissions:
+    - index_patterns:
+        - "sec*"
+      allowed_actions:
+        - "indices:data/write/*"
+
+# Reads and writes sec* under a field rule.
+sec_bulk_fls:
+  reserved: false
+  cluster_permissions:
+    - "cluster_composite_ops"
+  index_permissions:
+    - index_patterns:
+        - "sec*"
+      fls:
+        - "~secret"
+      allowed_actions:
+        - "read"
+        - "indices:data/write/*"

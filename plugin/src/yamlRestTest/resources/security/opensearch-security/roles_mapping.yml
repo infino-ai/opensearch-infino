@@ -52,3 +52,18 @@ sec_create:
   reserved: false
   users:
     - "create_user"
+
+sec_bulk_read:
+  reserved: false
+  users:
+    - "bulk_reader"
+
+sec_bulk_write:
+  reserved: false
+  users:
+    - "bulk_writer"
+
+sec_bulk_fls:
+  reserved: false
+  users:
+    - "bulk_fls_user"

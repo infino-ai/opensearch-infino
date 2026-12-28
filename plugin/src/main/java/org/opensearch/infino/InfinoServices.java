@@ -4,6 +4,7 @@
 
 package org.opensearch.infino;
 
+import org.opensearch.action.support.ActionFilters;
 import org.opensearch.action.support.AutoCreateIndex;
 import org.opensearch.cluster.action.index.MappingUpdatedAction;
 import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
@@ -102,7 +103,15 @@ public final class InfinoServices extends AbstractLifecycleComponent {
         InfinoSecurity.bind(injector);
         // Whether it runs here, which decides whether a read sees its own index (see InfinoAccess#reading).
         List<String> plugins = injector.getInstance(PluginsService.class).filterPlugins(Plugin.class).stream().map(p -> p.getClass().getName()).toList();
-        InfinoAccess.securityRuns(InfinoSecurityCalls.runs(injector.getInstance(Settings.class), plugins));
+        boolean securityRuns = InfinoSecurityCalls.runs(injector.getInstance(Settings.class), plugins);
+        InfinoAccess.securityRuns(securityRuns);
+        // And whether the items of a bulk or multi-get answered from the tables are checked by it, as a stock shard's are.
+        InfinoItemPermissions.bind(
+            injector.getInstance(ActionFilters.class),
+            InfinoServices.transportService.getTaskManager(),
+            threadPool.getThreadContext(),
+            securityRuns
+        );
         // Registered cluster state is sent as REST requests, whose bodies the
         // node parses with this, each in the empty context the node starts
         // with (no request has run on this thread yet).
