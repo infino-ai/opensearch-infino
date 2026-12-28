@@ -4865,14 +4865,13 @@ public class InfinoAggregationProcessor {
 
         /**
          * Whether a bucket of this level is the rows whose key equals the
-         * bucket's, as {@link #rowPredicate} reads it (or, over the documents,
-         * {@link #docPredicate} for a field each document gives one value), so
-         * a list of keys may stand for a list of buckets: not a date bucket,
-         * which is a range of dates, nor a double or date key, which a list
-         * of keys would compare as another type.
+         * bucket's, as {@link #rowPredicate} reads it, so a list of row values
+         * may stand for a list of buckets: not a date bucket, which is a range
+         * of dates, nor a double or date key, which {@link #tupleRestriction}
+         * lists only for a level on its own.
          */
-        boolean keyedByEquality(boolean perValue) {
-            return date == null && keyKind != KeyKind.DOUBLE && keyKind != KeyKind.DATE && (perValue || !source.multi());
+        boolean keyedByEquality() {
+            return date == null && keyKind != KeyKind.DOUBLE && keyKind != KeyKind.DATE;
         }
 
         /**
@@ -9919,7 +9918,7 @@ public class InfinoAggregationProcessor {
             if (!(leaf instanceof Significant s) || !s.metrics.isEmpty()) {
                 continue;
             }
-            String restriction = keptBuckets(chain, kept, leafRows, from, where);
+            String restriction = keptBuckets(chain, kept, leafRows);
             if (fencedForeground(s, chain, kept, leafRows, from, where, restriction)) {
                 continue;
             }
@@ -9962,19 +9961,18 @@ public class InfinoAggregationProcessor {
 
     /**
      * The rows of the chain's kept leaf buckets, as a predicate: the
-     * {@link #tupleRestriction} of {@code kept}, or, when the chain is one
+     * {@link #bucketsRestriction} of {@code kept}, or, when the chain is one
      * terms level that kept every group it has ({@link #keptEveryGroup}),
      * the rows with its key. A document is then in a kept bucket exactly
      * when it has a key, and the engine checks one null rather than the key
-     * against every bucket's. The documents are those of {@code from} that
-     * {@code where} keeps.
+     * against every bucket's.
      */
-    static String keptBuckets(List<Grouped> chain, List<List<Object>> kept, List<Map<String, Object>> leafRows, String from, String where) {
+    static String keptBuckets(List<Grouped> chain, List<List<Object>> kept, List<Map<String, Object>> leafRows) {
         if (chain.size() == 1 && keptEveryGroup(chain.get(0), leafRows)) {
             Grouped level = chain.get(0);
             return presence(level.keyExpr, level.source);
         }
-        return tupleRestriction(chain, kept, chain.size(), false, from, where);
+        return bucketsRestriction(chain, kept, chain.size(), true);
     }
 
     /**
@@ -10332,7 +10330,7 @@ public class InfinoAggregationProcessor {
         for (FencedBucket b : unproven) {
             tuples.add(b.tuple);
         }
-        Map<List<String>, List<Map<String, Object>>> full = fullForeground(s, chain, from, where, tupleRestriction(chain, tuples, chain.size(), false, from, where));
+        Map<List<String>, List<Map<String, Object>>> full = fullForeground(s, chain, from, where, bucketsRestriction(chain, tuples, chain.size(), true));
         List<ForegroundBucket> buckets = new ArrayList<>();
         Map<String, Long> sums = new HashMap<>();
         for (FencedBucket b : unproven) {
@@ -11072,8 +11070,9 @@ public class InfinoAggregationProcessor {
      * rows that each hold one value of a field ({@code perValue},
      * {@link Grouped#rowPredicate}), else over the documents
      * ({@link Grouped#docPredicate}) of {@code from} that {@code where}
-     * keeps (null over rows). Where every level's bucket is its key
-     * itself ({@link Grouped#keyedByEquality}), the tuples are one list,
+     * keeps (null over rows), which takes one tuple alone. Where every
+     * level's bucket is its key itself ({@link Grouped#keyedByEquality}), or
+     * the one level is terms of any key, the tuples are one list,
      * {@code k0 IN (a, ..) AND k1 IN (b, ..) AND (k0, k1) IN ((a, b), ..)},
      * whose connectives grow with the depth, not with how many buckets the
      * levels keep: a deep nesting keeps many, and the engine refuses a
@@ -11101,7 +11100,7 @@ public class InfinoAggregationProcessor {
                 List<String> ands = new ArrayList<>();
                 for (int j = 0; j < level; j++) {
                     if (!held.contains(j)) {
-                        ands.add(perValue ? chain.get(j).rowPredicate(null) : chain.get(j).docPredicate(null, from, where));
+                        ands.add(chain.get(j).rowPredicate(null));
                     }
                 }
                 if (!held.isEmpty()) {
@@ -11113,7 +11112,8 @@ public class InfinoAggregationProcessor {
         }
         boolean listed = kept.size() > 1;
         for (int j = 0; j < level && listed; j++) {
-            listed = chain.get(j).keyedByEquality(perValue);
+            Grouped g = chain.get(j);
+            listed = g.keyedByEquality() || level == 1 && g.terms;
         }
         int lead = level == 1 ? 0 : leadLevel(chain, level);
         listed = listed && lead >= 0;
@@ -11136,7 +11136,7 @@ public class InfinoAggregationProcessor {
             if (listed && !keys.contains(null) && !negativeLead(chain, keys, lead, level)) {
                 literals = new ArrayList<>(level);
                 for (int j = 0; j < level; j++) {
-                    literals.add(Grouped.keyLiteral(chain.get(j).keyKind, keys.get(j)));
+                    literals.add(listedLiteral(chain.get(j).keyKind, keys.get(j)));
                 }
             }
             if (literals != null) {
@@ -11196,12 +11196,9 @@ public class InfinoAggregationProcessor {
             }
         }
         boolean missing = kept.stream().anyMatch(bucket -> named.stream().anyMatch(j -> bucket.get(j) == null));
-        if (named.size() == count && !missing || kept.size() == 1) {
-            return tupleRestriction(chain, kept, count, true, null, null);
-        }
-        if (others || missing) {
+        if (named.size() == count || others || missing || kept.size() == 1) {
             String each = tupleRestriction(chain, kept, count, true, null, null);
-            if (connectives(each) <= MAX_REPEATED_CONNECTIVES) {
+            if (kept.size() == 1 || connectives(each) <= MAX_REPEATED_CONNECTIVES) {
                 return each;
             }
         }
