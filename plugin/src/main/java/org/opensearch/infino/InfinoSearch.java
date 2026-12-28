@@ -109,7 +109,6 @@ import java.util.function.IntFunction;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
-import java.util.stream.Collectors;
 
 /**
  * Answers one {@code _search} for one Infino-backed index from its table,
@@ -1240,7 +1239,7 @@ public final class InfinoSearch {
     }
 
     /**
-     * A total counted beside the page, never below the page's own rows: the
+     * A total counted apart from the page, never below the page's own rows: the
      * count and the hit read are separate snapshots, so an append between
      * them can show a row the count did not see.
      */
@@ -1346,13 +1345,9 @@ public final class InfinoSearch {
             return InfinoNative.sqlRows(unsortedStatement(plan, fetch, seqNoAndPrimaryTerm, wantsSource(source)));
         }
         boolean withSource = wantsSource(source);
-        List<Map<String, Object>> rows = seqNoAndPrimaryTerm ? null : smallTablePage(plan, fetch, selectsSource(plan, fetch, Keyset.WHOLE, withSource));
+        List<Map<String, Object>> rows;
         // The leading rows that carry their sources from the hit statement.
         int sourced;
-        if (rows != null) {
-            inStatement[0] = sourceInSortedStatement(plan, fetch, Keyset.WHOLE) ? rows.size() : 0;
-            return rows;
-        }
         Plan paged = pastBothZeros(plan);
         if (splitsMissingTail(paged)) {
             // The rows past a present first sort value come first; the
@@ -1376,48 +1371,6 @@ public final class InfinoSearch {
         }
         inStatement[0] = sourced;
         return rows;
-    }
-
-    /**
-     * Every row the query keeps of a table of few rows, put in the page's
-     * order here: the engine reads them without planning a statement when they
-     * need no order. Null for a page that needs another read.
-     */
-    private static List<Map<String, Object>> smallTablePage(Plan plan, int fetch, boolean withSource) {
-        if (!sortsByColumns(plan)
-            || !InfinoAggregationProcessor.asksTable(plan)
-            || InfinoQueryTranslator.readsTextIndex(plan.hitWhere())
-            || InfinoQueryTranslator.joinsById(plan.hitWhere())) {
-            return null;
-        }
-        Long tableRows = InfinoNative.countFromIndex(plan.table(), InfinoQueryTranslator.ALL);
-        // A source is read only for a row on the page, and the engine plans any statement over more than MAX_WALKED_ROWS.
-        int most = Math.min(withSource ? fetch : Math.max(fetch, MAX_SMALL_TABLE_ROWS), InfinoAggregationProcessor.MAX_WALKED_ROWS);
-        if (tableRows == null || tableRows > most) {
-            return null;
-        }
-        Set<String> columns = new LinkedHashSet<>(List.of(InfinoQueryTranslator.OSID));
-        if (withSource) {
-            columns.add(InfinoQueryTranslator.SOURCE);
-        }
-        plan.sorts().forEach(s -> columns.add(s.name()));
-        InfinoRow.Page read = InfinoNative.sqlRowsWithin(
-            "SELECT "
-                + columns.stream().map(InfinoQueryTranslator::quoteIdent).collect(Collectors.joining(", "))
-                + " FROM "
-                + plan.query().from()
-                + " WHERE "
-                + plan.hitWhere()
-                + " LIMIT "
-                + (most + 1),
-            // A KiB a row, more for a page's sources.
-            withSource ? InfinoAggregationProcessor.MAX_WALKED_BYTES : most << 10
-        );
-        // Rows added since the count can pass the limit, and this read then misses some.
-        if (read == null || read.rows().size() > most) {
-            return null;
-        }
-        return inOrder(read.rows(), plan.sorts());
     }
 
     /** Whether {@code plan}'s page is a first page in the order of its table's own columns, with no collapse and no script field. */
@@ -1737,8 +1690,7 @@ public final class InfinoSearch {
                 );
                 rows = read.rows();
                 counted = read.total();
-                // More rows than the page asked for are every row the query keeps (smallTablePage).
-                shortPage = chosen[0] != fetch && shortPageIsTotal(plan);
+                shortPage = chosen[0] < fetch && shortPageIsTotal(plan);
             }
         } catch (RuntimeException | Error e) {
             // A page that fails waits out its count rather than leave it running past the request.
@@ -1757,9 +1709,9 @@ public final class InfinoSearch {
             // Already counting: it is not left running past the request.
             total = besideTotal(InfinoServices.await(beside), rows.size());
         } else if (exact && shortPage) {
-            total = chosen[0] > fetch ? chosen[0] : rows.size();
+            total = rows.size();
         } else if (exact) {
-            total = total(plan, cap);
+            total = besideTotal(total(plan, cap), rows.size());
         } else {
             total = rows.size();
         }
@@ -2329,9 +2281,6 @@ public final class InfinoSearch {
     static boolean sourcesById(Plan plan) {
         return plan.collapse() == null && (!plan.sorts().isEmpty() || rankedInWindow(plan));
     }
-
-    /** Most rows of a table read in full to sort or count them here: past about this many, reading them costs more than planning a statement. */
-    static final int MAX_SMALL_TABLE_ROWS = 1024;
 
     /** Most rows a sorted page reads with their sources in its hit statement ({@link #sourceInSortedStatement}). */
     static final int SORTED_SOURCE_ROWS = 100;
@@ -4321,9 +4270,8 @@ public final class InfinoSearch {
      * the token index is counted from that index itself when it is filters and
      * one OR of plain-words text clauses
      * ({@link InfinoQueryTranslator#textCountStatement}). A condition on the
-     * table's columns plans no statement when a range index counts it, the
-     * table's statistics rule every row out, or the table has few rows
-     * ({@link #countWithoutPlan}).
+     * table's columns plans no statement when a range index counts it or the
+     * table's statistics rule every row out ({@link #countWithoutPlan}).
      */
     static long count(String table, Translation q, long cap) {
         String where = q.where();
@@ -4334,7 +4282,7 @@ public final class InfinoSearch {
                 : firstCount(InfinoNative.sqlRows("SELECT COUNT(*) AS c FROM " + q.from() + " WHERE " + where));
         }
         if (!InfinoQueryTranslator.readsTextIndex(where)) {
-            Long unplanned = countWithoutPlan(table, q);
+            Long unplanned = countWithoutPlan(table, where);
             if (unplanned != null) {
                 return unplanned;
             }
@@ -4354,30 +4302,15 @@ public final class InfinoSearch {
 
     /**
      * The rows a condition on the table's columns keeps, where no statement
-     * need be planned: from a range index, none by the table's statistics, or
-     * by reading the row ids of a table of few rows. Null otherwise.
+     * need be planned: from a range index, or none by the table's statistics.
+     * Null otherwise.
      */
-    private static Long countWithoutPlan(String table, Translation q) {
-        String where = q.where();
+    private static Long countWithoutPlan(String table, String where) {
         Long indexed = InfinoNative.countFromIndex(table, where);
         if (indexed != null || InfinoQueryTranslator.ALL.equals(where)) {
             return indexed;
         }
-        if (!InfinoNative.mayMatch(table, where)) {
-            return 0L;
-        }
-        if (InfinoNative.hosted() || !q.from().equals(InfinoQueryTranslator.quoteIdent(table)) || InfinoQueryTranslator.joinsById(where)) {
-            return null;
-        }
-        Long tableRows = InfinoNative.countFromIndex(table, InfinoQueryTranslator.ALL);
-        if (tableRows == null || tableRows > MAX_SMALL_TABLE_ROWS) {
-            return null;
-        }
-        int rows = InfinoNative.sqlRows(
-            "SELECT " + InfinoQueryTranslator.quoteIdent(InfinoSql.ROW_ID) + " FROM " + q.from() + " WHERE " + where + " LIMIT " + (MAX_SMALL_TABLE_ROWS + 1)
-        ).size();
-        // Rows added since the table's count can pass the limit, and this read then misses some.
-        return rows > MAX_SMALL_TABLE_ROWS ? null : (long) rows;
+        return InfinoNative.mayMatch(table, where) ? null : 0L;
     }
 
     /** The count {@code c} of a {@code SELECT COUNT(*) AS c} statement's rows; 0 for none. */

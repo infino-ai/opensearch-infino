@@ -11,6 +11,7 @@ import org.opensearch.common.logging.Loggers;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
 import org.opensearch.core.index.Index;
+import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.script.Script;
 import org.opensearch.search.SearchHit;
 import org.opensearch.search.SearchModule;
@@ -103,6 +104,15 @@ public class InfinoZeroCursorTests extends OpenSearchTestCase {
         } catch (Exception e) {
             bad.add(what + " threw " + e.getMessage());
         }
+    }
+
+    /** A page smaller than its matches puts a -0.0 of a later file before the 0.0 rows of an earlier one. */
+    public void testAShortPageHoldsTheLowerZeroOfALaterFile() {
+        index(0, 20, i -> "{\"d\":0.0,\"l\":1}");
+        index(20, 1, i -> "{\"d\":-0.0,\"l\":1}");
+        SearchSourceBuilder source = new SearchSourceBuilder().query(QueryBuilders.termQuery("l", 1)).sort("d", SortOrder.ASC);
+        assertEquals("a20", hits(source.shallowCopy().size(5))[0].getId());
+        assertEquals("a20", hits(source.shallowCopy().sort("l", SortOrder.ASC).size(5))[0].getId());
     }
 
     /** A cursor of the sort's value alone skips every row holding that zero and none holding the other. */
