@@ -255,7 +255,10 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
         long deadline = start + bulk.timeout().nanos();
         // A merge reads the document, and one that changes nothing is answered without a
         // write, so the caller's right to the items is checked first; the shard would only
-        // check it for the write a merge ends in.
+        // check it for the write a merge ends in. So the security plugin judges and audits
+        // such an update twice: here as the update it came as, and at the shard as the
+        // whole-document write it ends in. Neither can stand in for the other: the shard
+        // never sees the update, and nothing here sees the write.
         Map<ShardId, Exception> refusals = new HashMap<>();
         InfinoItemPermissions.writes(itemsByShard(bulk, merged), refusals::put, listener::onFailure, () -> {
             if (refusals.isEmpty()) {
