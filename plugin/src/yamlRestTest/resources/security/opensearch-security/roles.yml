@@ -133,7 +133,7 @@ sec_bulk_write:
       allowed_actions:
         - "indices:data/write/*"
 
-# Reads and writes sec* under a field rule.
+# Reads and writes sec* under a field rule, and flsfree* under none.
 sec_bulk_fls:
   reserved: false
   cluster_permissions:
@@ -143,6 +143,11 @@ sec_bulk_fls:
         - "sec*"
       fls:
         - "~secret"
+      allowed_actions:
+        - "read"
+        - "indices:data/write/*"
+    - index_patterns:
+        - "flsfree*"
       allowed_actions:
         - "read"
         - "indices:data/write/*"

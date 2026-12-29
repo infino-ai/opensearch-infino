@@ -49,6 +49,21 @@
         index: secb-proxy
         id: "1"
         body: { doc: { n: 5 } }
+  # A bulk update under a field rule is refused as well, before the plugin merges it, and the document is left as it was.
+  - do:
+      headers: { Authorization: "Basic YnVsa19mbHNfdXNlcjphZG1pbg==" }
+      bulk:
+        refresh: true
+        body:
+          - update: { _index: secb-proxy, _id: "1" }
+          - { doc: { n: 5 } }
+  - match: { errors: true }
+  - match: { items.0.update.error.reason: /field|FLS/ }
+  - do:
+      get:
+        index: secb-proxy
+        id: "1"
+  - match: { _source.n: 1 }
   # A caller who may write the index does.
   - do:
       headers: { Authorization: "Basic YnVsa193cml0ZXI6YWRtaW4=" }
@@ -113,6 +128,21 @@
         index: secb-shard
         id: "1"
         body: { doc: { n: 5 } }
+  # A bulk update under a field rule is refused as well, before the plugin merges it for the shard, and the document is left as it was.
+  - do:
+      headers: { Authorization: "Basic YnVsa19mbHNfdXNlcjphZG1pbg==" }
+      bulk:
+        refresh: true
+        body:
+          - update: { _index: secb-shard, _id: "1" }
+          - { doc: { n: 5 } }
+  - match: { errors: true }
+  - match: { items.0.update.error.reason: /field|FLS/ }
+  - do:
+      get:
+        index: secb-shard
+        id: "1"
+  - match: { _source.n: 1 }
   # A caller who may write the index does.
   - do:
       headers: { Authorization: "Basic YnVsa193cml0ZXI6YWRtaW4=" }
@@ -152,7 +182,13 @@
       count:
         index: other-proxy
   - match: { count: 0 }
-  # Under a field rule a write is refused item by item, not as a whole bulk.
+  # Under a field rule a write is refused item by item, not as a whole bulk: the same caller's
+  # item for an index they may write under no rule goes in.
+  - do:
+      indices.create:
+        index: flsfree-proxy
+        body:
+          settings: { index.infino.mode: proxy, number_of_shards: 1, number_of_replicas: 0 }
   - do:
       headers: { Authorization: "Basic YnVsa19mbHNfdXNlcjphZG1pbg==" }
       bulk:
@@ -160,18 +196,22 @@
         body:
           - index: { _index: secb-proxy, _id: "6" }
           - { tag: z, n: 6 }
-          - index: { _index: other-proxy, _id: "6" }
+          - index: { _index: flsfree-proxy, _id: "6" }
           - { n: 6 }
   - match: { errors: true }
   - match: { items.0.index.status: 403 }
-  - match: { items.1.index.status: 403 }
+  - match: { items.1.index.status: 201 }
   - do:
       count:
         index: secb-proxy
   - match: { count: 3 }
   - do:
+      count:
+        index: flsfree-proxy
+  - match: { count: 1 }
+  - do:
       indices.delete:
-        index: secb-proxy,secb-shard,other-proxy
+        index: secb-proxy,secb-shard,other-proxy,flsfree-proxy
 
 ---
 "Security: a multi-get reads only the indices the caller may read, in either mode":
