@@ -95,6 +95,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -299,8 +300,24 @@ public final class InfinoSearch {
      * comparator reads as a 32-bit int. {@code ip} marks a sort on an ip
      * field: {@code expr} is the addresses' key ({@link InfinoIp#key}), which
      * orders them as stock does, and a hit carries the address the key holds.
+     * {@code column} is the name the sort was made with, which
+     * {@link #selectedAs} leaves as it is.
      */
-    record SortSpec(String expr, String name, SqlType type, boolean desc, boolean nullsFirst, boolean noneMissing, boolean asInt, boolean ip) {
+    record SortSpec(
+        String expr,
+        String name,
+        SqlType type,
+        boolean desc,
+        boolean nullsFirst,
+        boolean noneMissing,
+        boolean asInt,
+        boolean ip,
+        String column
+    ) {
+        SortSpec(String expr, String name, SqlType type, boolean desc, boolean nullsFirst, boolean noneMissing, boolean asInt, boolean ip) {
+            this(expr, name, type, desc, nullsFirst, noneMissing, asInt, ip, name);
+        }
+
         SortSpec(String expr, String name, SqlType type, boolean desc, boolean nullsFirst, boolean noneMissing, boolean asInt) {
             this(expr, name, type, desc, nullsFirst, noneMissing, asInt, false);
         }
@@ -311,6 +328,11 @@ public final class InfinoSearch {
 
         SortSpec(String expr, String name, SqlType type, boolean desc) {
             this(expr, name, type, desc, false, false);
+        }
+
+        /** This sort with its value selected under {@code alias}. */
+        SortSpec selectedAs(String alias) {
+            return new SortSpec(expr, alias, type, desc, nullsFirst, noneMissing, asInt, ip, column);
         }
 
         /** This sort on a field stock's comparator reads as a 32-bit int when {@code asInt} ({@link #standIn}). */
@@ -1046,7 +1068,28 @@ public final class InfinoSearch {
             boolean greatest = mode == null ? desc : mode == SortMode.MAX;
             out.add(SortSpec.ofValues(c, values, greatest, desc).asInt(asInt).withMissing(fs.missing(), asFloat, nowMillis));
         }
+        nameRepeatsApart(out, cols);
         return out;
+    }
+
+    /**
+     * Gives each sort that is not a plain read of its column, or repeats one,
+     * a name of its own: a value selected under a column's name is what the
+     * ORDER BY reads for the column.
+     */
+    private static void nameRepeatsApart(List<SortSpec> sorts, Map<String, Column> cols) {
+        Set<String> kept = new HashSet<>();
+        for (int i = 0; i < sorts.size(); i++) {
+            SortSpec s = sorts.get(i);
+            if (s.isScore() || s.expr().equals(InfinoQueryTranslator.quoteIdent(s.name())) && kept.add(s.name())) {
+                continue;
+            }
+            String alias = "sort" + i;
+            while (cols.containsKey(alias)) {
+                alias = "_" + alias;
+            }
+            sorts.set(i, s.selectedAs(alias));
+        }
     }
 
     /**
@@ -2949,10 +2992,11 @@ public final class InfinoSearch {
                 same = col + " IS NULL";
             } else {
                 // A date sort's value as text is read by its field's own format, as stock reads it.
-                Column sorted = plan.cols().get(s.name());
+                Column sorted = plan.cols().get(s.column());
                 // An ip field's address is compared by its key, as the sort orders it.
                 String lit = s.name().equals(InfinoSql.ROW_ID) ? rowIdLiteral(value)
                     : s.ip() ? InfinoIp.keyLiteral(value)
+                    : s.type() == SqlType.INT ? longCursor(value, now)
                     : InfinoQueryTranslator.literalForType(s.type(), value, now, sorted == null ? null : sorted.dateFormat());
                 if (lit == null) {
                     throw new IllegalArgumentException("[infino] search_after value [" + value + "] is not a " + s.type().name().toLowerCase(Locale.ROOT));
@@ -2967,6 +3011,15 @@ public final class InfinoSearch {
             equal.add(same);
         }
         return "(" + String.join(" OR ", alternatives) + ")";
+    }
+
+    /** {@code value} as OpenSearch reads a cursor on a long, its fraction dropped; null when it is no number. */
+    private static String longCursor(Object value, long now) {
+        try {
+            return Long.toString(value instanceof Number n ? n.longValue() : DocValueFormat.RAW.parseLong(value.toString(), false, () -> now));
+        } catch (NumberFormatException e) {
+            return null;
+        }
     }
 
     /**
@@ -3261,12 +3314,12 @@ public final class InfinoSearch {
                     }
                 }
             }
-            fillFields(h, docValues, docValueFields, cols, true, nested);
+            fillFields(h, docValues, docValueFields, cols, copies.rules(), true, nested);
         }
         if (!fetchFields.isEmpty() && stored.enabled()) {
             if (ranges.isEmpty()) {
                 Map<String, Object> fetched = flat != null && stored.whole() ? flat : withoutIgnored(flat(stored.kept(src)), ignored);
-                fillFields(h, withSourcePaths(fetched, copies), fetchFields, cols, false, nested);
+                fillFields(h, withSourcePaths(fetched, copies), fetchFields, cols, copies.rules(), false, nested);
                 return;
             }
             Map<String, Object> kept = XContentHelper.convertToMap(new BytesArray(stored.kept(src)), true, MediaTypeRegistry.JSON).v2();
@@ -3274,7 +3327,7 @@ public final class InfinoSearch {
             flatten("", kept, fetched);
             fetched = withoutIgnored(fetched, ignored);
             fetched.keySet().removeIf(ranges::covers);
-            fillFields(h, withSourcePaths(fetched, copies), fetchFields, cols, false, nested);
+            fillFields(h, withSourcePaths(fetched, copies), fetchFields, cols, copies.rules(), false, nested);
             ranges.fill(h, kept, ignored);
         }
     }
@@ -3282,7 +3335,7 @@ public final class InfinoSearch {
     /**
      * The {@code copy_to} targets a request's hits read, resolved once for all
      * of them: each field's targets ({@code copies}, by the field's path), how
-     * each target reads a source value ({@code rules}, by its path), and the
+     * each field reads a source value ({@code rules}, by its path), and the
      * targets its {@code docvalue_fields} and {@code fields} name
      * ({@link #requestedTargets}).
      */
@@ -3292,13 +3345,13 @@ public final class InfinoSearch {
         Set<String> docValues,
         Set<String> fetched
     ) {
-        /** A table with no copy_to, or a request that names no target. */
+        /** No target, and no rule. */
         static final CopyTargets NONE = new CopyTargets(Map.of(), Map.of(), Set.of(), Set.of());
 
         /** The targets of {@code table}'s mapping that {@code docValueFields} and {@code fetchFields} name. */
         static CopyTargets of(String table, List<FieldAndFormat> docValueFields, List<FieldAndFormat> fetchFields, Map<String, Column> cols) {
             Map<String, List<String>> copies = InfinoNative.copies(table);
-            return copies.isEmpty() ? NONE : of(copies, InfinoNative.sourceRules(table), docValueFields, fetchFields, cols);
+            return of(copies, InfinoNative.sourceRules(table), docValueFields, fetchFields, cols);
         }
 
         static CopyTargets of(
@@ -3524,11 +3577,14 @@ public final class InfinoSearch {
     private static Object docValue(Column c, Object v) {
         try {
             if ("i64".equals(c.type())) {
-                return NumberFieldMapper.NumberType.LONG.parse(v, true).longValue();
+                if (v instanceof Integer || v instanceof Long) {
+                    return ((Number) v).longValue();
+                }
+                return NumberFieldMapper.NumberType.LONG.parse(v instanceof String s ? s.trim() : v, true).longValue();
             }
             if ("f64".equals(c.type())) {
                 return c.fieldType() != null && c.fieldType().rounds()
-                    ? c.fieldType().kept(v)
+                    ? c.fieldType().shown(v)
                     : NumberFieldMapper.NumberType.DOUBLE.parse(v, true).doubleValue();
             }
         } catch (IllegalArgumentException e) {
@@ -3541,6 +3597,14 @@ public final class InfinoSearch {
             return InfinoIp.canonical(v);
         }
         if (c.isString()) {
+            if (v instanceof Double d) {
+                // As the table holds a number sent to a string field: 12345678.9, where Java writes 1.23456789E7, and 1e+16.
+                if (Math.abs(d) < 1e-5 || Math.abs(d) >= 1e16) {
+                    return d.toString().replace(".0E", "E").replace("E-", "e-").replace("E", "e+");
+                }
+                String digits = new BigDecimal(d.toString()).stripTrailingZeros().toPlainString();
+                return digits.indexOf('.') < 0 ? digits + ".0" : digits;
+            }
             return String.valueOf(v);
         }
         return v;
@@ -3704,6 +3768,7 @@ public final class InfinoSearch {
         Map<String, Object> flat,
         List<FieldAndFormat> fields,
         Map<String, Column> cols,
+        Map<String, InfinoSourceRule> rules,
         boolean docValues,
         Set<String> nested
     ) {
@@ -3714,7 +3779,7 @@ public final class InfinoSearch {
             if (!pattern) {
                 // A plain name matches only the leaf of that path: one lookup, not a match against every leaf.
                 if (flat.containsKey(f.field) && !(docValues && underNested(f.field, nested))) {
-                    fillField(h, f.field, flat.get(f.field), cols.get(f.field), f.format, docValues);
+                    fillField(h, f.field, flat.get(f.field), cols.get(f.field), rules.get(f.field), f.format, docValues);
                     found = true;
                 }
             } else {
@@ -3723,7 +3788,7 @@ public final class InfinoSearch {
                         continue;
                     }
                     if (Regex.simpleMatch(f.field, e.getKey())) {
-                        fillField(h, e.getKey(), e.getValue(), cols.get(e.getKey()), f.format, docValues);
+                        fillField(h, e.getKey(), e.getValue(), cols.get(e.getKey()), rules.get(e.getKey()), f.format, docValues);
                         found = true;
                     }
                 }
@@ -3731,7 +3796,7 @@ public final class InfinoSearch {
             if (!found && !pattern && !(docValues && underNested(f.field, nested))) {
                 List<Object> inObjects = valuesAt(flat, f.field);
                 if (!inObjects.isEmpty()) {
-                    fillField(h, f.field, inObjects, cols.get(f.field), f.format, docValues);
+                    fillField(h, f.field, inObjects, cols.get(f.field), rules.get(f.field), f.format, docValues);
                 }
             }
             for (Map.Entry<String, Column> e : aliases) {
@@ -3741,7 +3806,10 @@ public final class InfinoSearch {
                     if (docValues && (underNested(e.getKey(), nested) || underNested(target, nested))) {
                         continue;
                     }
-                    fillField(h, e.getKey(), flat.get(target), c, f.format, docValues);
+                    // A multi-field has a rule of its own; a field alias reads by its target's.
+                    InfinoSourceRule own = rules.get(e.getKey());
+                    InfinoSourceRule rule = own == null || InfinoNative.ALIAS_TYPE.equals(own.type()) ? rules.get(target) : own;
+                    fillField(h, e.getKey(), flat.get(target), c, rule, f.format, docValues);
                 }
             }
         }
@@ -3768,13 +3836,26 @@ public final class InfinoSearch {
      * One field on the hit under {@code name}: the source's value at its path, a date in
      * {@code format}, and a number of {@code docvalue_fields} in its decimal {@code format}, as
      * stock's doc values format gives it ({@code "#.0"} gives {@code 1} as {@code "1.0"}).
+     * A value longer than the {@code ignore_above} of {@code rule}, the field's, is left out.
      */
-    private static void fillField(SearchHit h, String name, Object value, Column c, String format, boolean docValues) {
+    private static void fillField(
+        SearchHit h,
+        String name,
+        Object value,
+        Column c,
+        InfinoSourceRule rule,
+        String format,
+        boolean docValues
+    ) {
         DocValueFormat decimal = docValues && c != null && c.element().isNumeric() && format != null && !USE_FIELD_MAPPING.equals(format)
             ? new DocValueFormat.Decimal(format)
             : null;
         List<Object> values = new ArrayList<>();
         List<Object> read = leaves(value, new ArrayList<>());
+        // A masked value is the mask, whose length says nothing of the value's.
+        if (rule != null && !(c != null && c.masked()) && read.removeIf(v -> !rule.holds(v)) && read.isEmpty()) {
+            return;
+        }
         for (Object v : docValues ? inDocValueOrder(read, c) : read) {
             if (decimal != null && v instanceof Number n) {
                 // A long field's doc values are longs, a double field's doubles.
@@ -3788,47 +3869,22 @@ public final class InfinoSearch {
 
     /**
      * A field's values as its doc values hold them, which is how stock hands
-     * out {@code docvalue_fields} ({@link #docValuesOrder}): a keyword's
-     * sorted by their UTF-8 bytes and each once, an address's by its 16-byte
-     * form and each once, a number's or boolean's in order with repeats kept.
-     * The source holds them as they were sent, so a session's protocols sent
-     * as {@code ["tcp", "http"]} are {@code ["http", "tcp"]} here, as on
-     * stock. A text or date column, an unknown field, and values the source
-     * holds as another type than the column's keep the source's order. So
-     * does a masked column: its values here are already the masks, and stock
-     * orders a masked field by the values it masks, which are not at hand.
-     * An address is read as stock indexed it ({@link InfinoIp#canonical}):
-     * two spellings of one address are one doc value, shown as stock prints
-     * it, and text that is no address has none.
+     * out {@code docvalue_fields}: each of the column's type
+     * ({@link #docValue}), in order ({@link #docValuesOrder}). A text, date,
+     * point or masked field, and one without a column, keep the source's values
+     * and order; stock orders a masked field by the values it masks.
      */
     private static List<Object> inDocValueOrder(List<Object> values, Column c) {
-        if (c == null || c.fts() || c.masked()) {
+        if (c == null || c.fts() || c.masked() || c.fieldType() != null && c.fieldType().isPoint()) {
             return values;
         }
         Column e = c.element();
-        if (isIp(e)) {
-            List<Object> addresses = new ArrayList<>(values.size());
-            for (Object v : values) {
-                String address = InfinoIp.canonical(v);
-                if (address != null) {
-                    addresses.add(address);
-                }
-            }
-            return docValuesOrder(addresses, true);
-        }
-        if (values.size() < 2) {
+        if (!(e.isNumeric() || e.isBoolean() || isIp(e) || e.isString())) {
             return values;
         }
-        boolean strings = true;
-        boolean numbersOrBooleans = true;
-        for (Object v : values) {
-            strings &= v instanceof String;
-            numbersOrBooleans &= v instanceof Number || v instanceof Boolean;
-        }
-        if (e.isString() && strings || (e.isNumeric() || e.isBoolean()) && numbersOrBooleans) {
-            return docValuesOrder(values, false);
-        }
-        return values;
+        // A table made outside the plugin may hold whole numbers past a long.
+        boolean whole = "i64".equals(e.type());
+        return docValuesOrder(values.stream().map(v -> whole && v instanceof BigInteger ? v : docValue(e, v)).filter(Objects::nonNull).toList(), isIp(e));
     }
 
     /** A source value's values, in order: an array inside an array is read through, as OpenSearch flattens arrays of arrays. */
@@ -4465,9 +4521,10 @@ public final class InfinoSearch {
             terminatedEarly |= answer.early();
             pages.add(answer.page());
         }
+        List<String> collapsedOn = source.collapse() == null ? null : answers.stream().map(a -> a.plan().collapse().name()).toList();
         // Leaves readKept as the only reference to the rows, so they can be freed as soon as they are dropped.
         answers = List.of();
-        SearchHits hits = merge(pages, source, sorts, total);
+        SearchHits hits = merge(pages, source, sorts, total, collapsedOn);
         refuse(indices, hits, source);
         if (!fillChosen(indices, pages, hits)) {
             // A kept hit's document was deleted after its page was read: read
@@ -4795,13 +4852,28 @@ public final class InfinoSearch {
      * and the window is applied once here, as a coordinator applies it over
      * its shards. {@code fixedTotal} stands in for the pages' own count when
      * given (a scroll's later pages repeat the first page's).
+     * {@code collapsedOn} is the field each page holds one hit a value of, null
+     * without a collapse: the first hit of a value stands for it over all pages.
      */
-    private static SearchHits merge(List<Page> pages, SearchSourceBuilder source, List<SortSpec> sorts, TotalHits fixedTotal) {
+    private static SearchHits merge(
+        List<Page> pages,
+        SearchSourceBuilder source,
+        List<SortSpec> sorts,
+        TotalHits fixedTotal,
+        List<String> collapsedOn
+    ) {
         long total = 0;
         boolean exact = true;
         float maxScore = Float.NaN;
         List<SearchHit> all = new ArrayList<>();
-        for (Page p : pages) {
+        Map<SearchHit, Object> collapseValues = new IdentityHashMap<>();
+        for (int i = 0; i < pages.size(); i++) {
+            Page p = pages.get(i);
+            if (collapsedOn != null) {
+                for (SearchHit h : p.hits()) {
+                    collapseValues.put(h, InfinoQueryPhaseSearcher.collapseValue(h, collapsedOn.get(i)));
+                }
+            }
             total += p.total();
             exact &= p.exact();
             all.addAll(p.hits());
@@ -4815,6 +4887,10 @@ public final class InfinoSearch {
                 ? Comparator.comparing(SearchHit::getScore)
                 : Comparator.comparing(SearchHit::getScore, Comparator.reverseOrder());
             all.sort(sorted ? bySortValues(sorts) : byScore);
+            if (collapsedOn != null) {
+                Set<Object> shown = new HashSet<>();
+                all.removeIf(h -> !shown.add(collapseValues.get(h)));
+            }
         }
         int from = Math.max(0, source.from());
         int size = source.size() < 0 ? DEFAULT_SIZE : source.size();

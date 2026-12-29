@@ -10,6 +10,8 @@
 
 ---
 "Shard mode: the first write to a missing data stream creates it":
+  - skip:
+      features: default_shards
   - do:
       indices.put_index_template:
         name: dsa-def-template
@@ -159,6 +161,8 @@
 
 ---
 "Proxy mode: the first write to a missing data stream creates it":
+  - skip:
+      features: default_shards
   - do:
       indices.put_index_template:
         name: dsa-px-template
@@ -309,6 +313,8 @@
 
 ---
 "A Lucene twin: the first write to a missing data stream creates it":
+  - skip:
+      features: default_shards
   - do:
       indices.put_index_template:
         name: dsa-luc-template

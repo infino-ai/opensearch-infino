@@ -52,6 +52,8 @@ teardown:
 
 ---
 "A first bulk to a new proxy index named by date math is found":
+  - skip:
+      features: default_shards
   - do:
       bulk:
         refresh: true
@@ -84,6 +86,8 @@ teardown:
 
 ---
 "A first bulk by date math to a new proxy index runs the pipeline it names and is found":
+  - skip:
+      features: default_shards
   - do:
       bulk:
         refresh: true

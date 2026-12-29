@@ -225,17 +225,25 @@ teardown:
   - match: { aggregations.n: { count: 3, min: -6.0, max: 10.0, avg: 2.6666666666666665, sum: 8.0 } }
 
 ---
-"Stats over a date and extended_stats are refused, not answered wrongly":
+"Stats over a date, each value printed as a date too, as stock answers them":
   - do:
-      catch: bad_request
+      search:
+        index: stm_luc
+        body: { size: 0, aggs: { s: { stats: { field: t } } } }
+  - match: { aggregations.s: { count: 6, min: 1767226200000.0, max: 1767241200000.0, avg: 1767235400000.0, sum: 10603412400000.0, min_as_string: "2026-01-01T00:10:00.000Z", max_as_string: "2026-01-01T04:20:00.000Z", avg_as_string: "2026-01-01T02:43:20.000Z", sum_as_string: "2306-01-04T16:20:00.000Z" } }
+  - do:
       search:
         index: stm_px
         body: { size: 0, aggs: { s: { stats: { field: t } } } }
+  - match: { aggregations.s: { count: 6, min: 1767226200000.0, max: 1767241200000.0, avg: 1767235400000.0, sum: 10603412400000.0, min_as_string: "2026-01-01T00:10:00.000Z", max_as_string: "2026-01-01T04:20:00.000Z", avg_as_string: "2026-01-01T02:43:20.000Z", sum_as_string: "2306-01-04T16:20:00.000Z" } }
   - do:
-      catch: bad_request
       search:
         index: stm_def,stm_def2
         body: { size: 0, aggs: { s: { stats: { field: t } } } }
+  - match: { aggregations.s: { count: 6, min: 1767226200000.0, max: 1767241200000.0, avg: 1767235400000.0, sum: 10603412400000.0, min_as_string: "2026-01-01T00:10:00.000Z", max_as_string: "2026-01-01T04:20:00.000Z", avg_as_string: "2026-01-01T02:43:20.000Z", sum_as_string: "2306-01-04T16:20:00.000Z" } }
+
+---
+"Extended_stats are refused, not answered wrongly":
   - do:
       catch: bad_request
       search:

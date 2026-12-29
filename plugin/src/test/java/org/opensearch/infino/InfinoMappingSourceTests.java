@@ -156,8 +156,8 @@ public class InfinoMappingSourceTests extends OpenSearchTestCase {
     /**
      * docvalue_fields hands a field's values out as its doc values hold
      * them: a keyword's sorted and each once, a number's sorted with repeats,
-     * an ip field's addresses canonical and each once; values of another type
-     * than their column keep the source's order, as does the fields option.
+     * an ip field's addresses canonical and each once, and a value the field
+     * could not read left out. The fields option keeps the source's order.
      */
     public void testDocValueFieldsAreInDocValueOrder() {
         String doc = "{\"protocol\":[\"tcp\",\"http\",\"tcp\"],\"port\":[443,80,443],"
@@ -182,9 +182,9 @@ public class InfinoMappingSourceTests extends OpenSearchTestCase {
         SearchHit docValues = new SearchHit(0, "d1", Map.of(), Map.of());
         InfinoSearch.fillRequested(docValues, doc, InfinoMappingSource.WHOLE, InfinoRangeFetch.Requested.NONE, all, List.of(), cols, List.of());
         assertEquals(List.of("http", "tcp"), docValues.field("protocol").getValues());
-        assertEquals(List.of(80, 443, 443), docValues.field("port").getValues());
+        assertEquals(List.of(80L, 443L, 443L), docValues.field("port").getValues());
         assertEquals(List.of("10.0.0.2", "10.0.0.10"), docValues.field("addr").getValues());
-        assertEquals(List.of(443, 80, "n/a", 443), docValues.field("code").getValues());
+        assertEquals(List.of(80L, 443L, 443L), docValues.field("code").getValues());
 
         SearchHit fields = new SearchHit(0, "d1", Map.of(), Map.of());
         InfinoSearch.fillRequested(fields, doc, InfinoMappingSource.WHOLE, InfinoRangeFetch.Requested.NONE, List.of(), all, cols, List.of());
@@ -197,11 +197,10 @@ public class InfinoMappingSourceTests extends OpenSearchTestCase {
      * docvalue_fields reads an address list as stock indexed it: each address
      * once, in the spelling stock prints, sorted by its 16-byte form, and text
      * that is no address left out (an empty field, which a response omits, as
-     * stock's doc values give). A number list mixing whole and fractional
-     * numbers keeps longs past 2^53 apart, and a number column holding a
-     * string keeps the source's order.
+     * stock's doc values give). A double field's whole numbers are doubles
+     * too, and a number sent as text is a number.
      */
-    public void testDocValueFieldsReadAddressesAndExactNumbers() {
+    public void testDocValueFieldsReadAddressesAndNumbersAsTheFieldDoes() {
         String doc = "{\"addr\":[\"10.0.0.2\",\"::ffff:10.0.0.1\",\"10.0.0.1\",\"::1\",\"not-an-ip\"],\"bad\":\"not-an-ip\","
             + "\"big\":[9007199254740993,9007199254740992,1.5],\"port\":[\"443\",80]}";
         InfinoNative.FieldType ip = new InfinoNative.FieldType("ip", 0);
@@ -226,8 +225,8 @@ public class InfinoMappingSourceTests extends OpenSearchTestCase {
         InfinoSearch.fillRequested(h, doc, InfinoMappingSource.WHOLE, InfinoRangeFetch.Requested.NONE, all, List.of(), cols, List.of());
         assertEquals(List.of("::1", "10.0.0.1", "10.0.0.2"), h.field("addr").getValues());
         assertEquals(List.of(), h.field("bad").getValues());
-        assertEquals(List.of(1.5, 9007199254740992L, 9007199254740993L), h.field("big").getValues());
-        assertEquals(List.of("443", 80), h.field("port").getValues());
+        assertEquals(List.of(1.5, 0x1p53, 0x1p53), h.field("big").getValues());
+        assertEquals(List.of(80L, 443L), h.field("port").getValues());
     }
 
     /**

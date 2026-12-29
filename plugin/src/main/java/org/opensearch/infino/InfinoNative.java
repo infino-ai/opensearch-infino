@@ -284,7 +284,7 @@ public final class InfinoNative {
     private static final String TYPE = "type";
     /** The mapping key naming a text field's index analyzer. */
     private static final String ANALYZER = "analyzer";
-    private static final String ALIAS_TYPE = "alias";
+    static final String ALIAS_TYPE = "alias";
     private static final String ALIAS_PATH = "path";
     private static final String FORMAT = "format";
     private static final String LOCALE = "locale";
@@ -336,18 +336,21 @@ public final class InfinoNative {
      * precision, as stock's field mapper reads it: a term is the rounded
      * value, and a range's bounds are the kept values stock reads them as. An
      * {@code ip} field's column holds its addresses as written, so a CIDR
-     * block in a term is the addresses it covers, not that text.
+     * block in a term is the addresses it covers, not that text. A
+     * {@code geo_point} or {@code xy_point} field's column holds a point's
+     * text, whatever shape it was sent in.
      */
     public record FieldType(String type, double scalingFactor) {
         static final String FLOAT = "float";
         static final String HALF_FLOAT = "half_float";
         static final String SCALED_FLOAT = "scaled_float";
         static final String IP = "ip";
+        private static final Set<String> POINTS = Set.of("geo_point", "xy_point");
 
         /** The field type a mapping's field declares, or null for one whose column carries its type. */
         static FieldType of(Map<?, ?> field) {
             Object type = field.get(TYPE);
-            if (FLOAT.equals(type) || HALF_FLOAT.equals(type) || IP.equals(type)) {
+            if (FLOAT.equals(type) || HALF_FLOAT.equals(type) || IP.equals(type) || type instanceof String s && POINTS.contains(s)) {
                 return new FieldType((String) type, 0);
             }
             if (SCALED_FLOAT.equals(type)) {
@@ -366,9 +369,18 @@ public final class InfinoNative {
             return IP.equals(type);
         }
 
+        boolean isPoint() {
+            return POINTS.contains(type);
+        }
+
         /** Whether the field's numbers are kept rounded to its precision. */
         boolean rounds() {
-            return !isIp();
+            return !isIp() && !isPoint();
+        }
+
+        /** {@code value} as the field's doc values give it: a scaled_float's multiplies by the inverse of its factor, as stock does. */
+        double shown(Object value) {
+            return SCALED_FLOAT.equals(type) ? Math.round(scaled(value)) * (1 / scalingFactor) : kept(value);
         }
 
         /** {@code value} as the field keeps it, the value a term on the field compares. */
@@ -1935,7 +1947,8 @@ public final class InfinoNative {
      * {@link #copyRefusal} reads. {@code noValueGap} are the text fields
      * whose {@code position_increment_gap} is 0, where a phrase may run from
      * one of a document's values into the next. {@code sourceRules} is how
-     * each typed field reads a value the fields option takes from the source
+     * each typed field reads a value the fields option takes from the source,
+     * and which values {@code docvalue_fields} shows
      * ({@link InfinoSourceRule}), by its path. {@code textFields} are each
      * text field's mapping by its path, which names its analyzers.
      * {@code analyzers} are the index analyzer each field names
@@ -2092,6 +2105,9 @@ public final class InfinoNative {
                         String subPath = path + "." + sub.getKey();
                         paths.add(subPath);
                         multiFields.add(subPath);
+                        if (sub.getValue() instanceof Map<?, ?> declared && declared.get(TYPE) instanceof String) {
+                            sourceRules.put(subPath, InfinoSourceRule.of(declared));
+                        }
                         if (sub.getValue() instanceof Map<?, ?> subField && normalizes(subField)) {
                             normalized.add(subPath);
                         } else if (sub.getValue() instanceof Map<?, ?> subField

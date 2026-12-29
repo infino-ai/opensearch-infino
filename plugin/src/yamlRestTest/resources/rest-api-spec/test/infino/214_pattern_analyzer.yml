@@ -2658,6 +2658,8 @@ teardown:
 
 ---
 "A refused pattern setting from an index or component template is refused at create, and a template that turns Infino on is refused when put":
+  - skip:
+      features: default_shards
   - do:
       indices.put_index_template:
         name: pa-tpl
@@ -2733,6 +2735,8 @@ teardown:
 
 ---
 "A data stream, a rollover and a closed index's settings update are refused when they would give a table a refused pattern setting":
+  - skip:
+      features: default_shards
   # A component template that leaves Infino to the index template is
   # changed after the template is put: the data stream and the rollover
   # that would make an index from it are refused, as an index create is.

@@ -379,6 +379,8 @@
 
 ---
 "A write to a data stream in proxy mode lands in its write index's table":
+  - skip:
+      features: default_shards
   - do:
       indices.put_index_template:
         name: ds-template

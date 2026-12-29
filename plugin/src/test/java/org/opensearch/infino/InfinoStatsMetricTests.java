@@ -10,27 +10,52 @@ import org.opensearch.core.index.Index;
 import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.script.Script;
+import org.opensearch.search.DocValueFormat;
 import org.opensearch.search.SearchModule;
+import org.opensearch.search.aggregations.Aggregation;
 import org.opensearch.search.aggregations.AggregationBuilder;
 import org.opensearch.search.aggregations.AggregationBuilders;
 import org.opensearch.search.aggregations.BucketOrder;
 import org.opensearch.search.aggregations.InternalAggregation;
+import org.opensearch.search.aggregations.bucket.MultiBucketsAggregation;
+import org.opensearch.search.aggregations.bucket.composite.CompositeAggregation;
+import org.opensearch.search.aggregations.bucket.composite.HistogramValuesSourceBuilder;
+import org.opensearch.search.aggregations.bucket.composite.TermsValuesSourceBuilder;
 import org.opensearch.search.aggregations.bucket.filter.Filter;
 import org.opensearch.search.aggregations.bucket.histogram.Histogram;
+import org.opensearch.search.aggregations.bucket.missing.Missing;
 import org.opensearch.search.aggregations.bucket.terms.Terms;
 import org.opensearch.search.aggregations.metrics.Avg;
+import org.opensearch.search.aggregations.metrics.Cardinality;
+import org.opensearch.search.aggregations.metrics.InternalTDigestPercentileRanks;
 import org.opensearch.search.aggregations.metrics.Max;
 import org.opensearch.search.aggregations.metrics.Min;
+import org.opensearch.search.aggregations.metrics.PercentileRanks;
+import org.opensearch.search.aggregations.metrics.PercentilesConfig;
 import org.opensearch.search.aggregations.metrics.Stats;
 import org.opensearch.search.aggregations.metrics.Sum;
+import org.opensearch.search.aggregations.metrics.TDigestState;
 import org.opensearch.search.aggregations.metrics.ValueCount;
+import org.opensearch.search.aggregations.pipeline.PipelineAggregator;
+import org.opensearch.search.aggregations.support.ValueType;
+import org.opensearch.search.aggregations.support.ValuesSourceAggregationBuilder;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.test.OpenSearchTestCase;
 
+import java.io.IOException;
+import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
+import java.util.stream.Collectors;
+import java.util.stream.DoubleStream;
+import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 /**
  * The {@code stats} metric read through the engine: its count, least,
@@ -47,7 +72,7 @@ public class InfinoStatsMetricTests extends OpenSearchTestCase {
     /** A second table of the same mapping, read with {@link #TABLE} as one. */
     private static final String OTHER = "stats_metric_other";
     /** g a keyword to group by, l a long and d a double to read, h a long to histogram, t a date, n a long some documents give several values. */
-    private static final String MAPPING = "{\"properties\":{\"g\":{\"type\":\"keyword\"},\"l\":{\"type\":\"long\"},\"d\":{\"type\":\"double\"},"
+    private static final String MAPPING = "{\"properties\":{\"year\":{\"type\":\"date\",\"format\":\"yyyy||epoch_millis\"},\"g\":{\"type\":\"keyword\"},\"l\":{\"type\":\"long\"},\"d\":{\"type\":\"double\"},"
         + "\"h\":{\"type\":\"long\"},\"t\":{\"type\":\"date\"},\"n\":{\"type\":\"long\"}}}";
     /** Documents the random comparison writes, at most. */
     private static final int MAX_DOCS = 60;
@@ -71,7 +96,9 @@ public class InfinoStatsMetricTests extends OpenSearchTestCase {
     public void setUp() throws Exception {
         super.setUp();
         // A filter's and a date histogram's results are read back through the plugin's registry, as on a node.
-        InfinoServices.namedWriteableRegistry(new NamedWriteableRegistry(new SearchModule(Settings.EMPTY, List.of()).getNamedWriteables()));
+        List<NamedWriteableRegistry.Entry> read = new ArrayList<>(new SearchModule(Settings.EMPTY, List.of()).getNamedWriteables());
+        read.add(new NamedWriteableRegistry.Entry(InternalAggregation.class, InfinoPercentileRanks.NAME, InfinoPercentileRanks::new));
+        InfinoServices.namedWriteableRegistry(new NamedWriteableRegistry(read));
         for (String t : List.of(TABLE, OTHER)) {
             InfinoNative.dropTable(t);
             InfinoNative.ensureTable(t, MAPPING);
@@ -108,6 +135,78 @@ public class InfinoStatsMetricTests extends OpenSearchTestCase {
         }
         InfinoSearch.Plan plan = InfinoSearch.plan(TABLE, source, System.currentTimeMillis());
         return new InfinoAggregationProcessor(new Index(TABLE, "_na_")).evaluate(List.of(agg), plan, null).aggregations().get(agg.getName());
+    }
+
+    /** A date prints in its field's format or the request's, in the request's zone; a number only in the request's. */
+    public void testAValuePrintsInItsFormat() {
+        index(TABLE, List.of("{\"t\":1700000000810,\"l\":7,\"n\":[1,3]}", "{\"t\":1700000600000,\"l\":8,\"year\":1700000600000}"));
+        index(OTHER, List.of("{\"t\":1690000000000,\"l\":2}"));
+        ZoneId tokyo = ZoneId.of("Asia/Tokyo");
+        PercentilesConfig hdr = new PercentilesConfig.Hdr();
+        Map<ValuesSourceAggregationBuilder<?>, String> cases = new LinkedHashMap<>();
+        cases.put(AggregationBuilders.min("m").field("t"), "\"value_as_string\":\"2023-07-22T04:26:40.000Z\"");
+        cases.put(AggregationBuilders.max("m").field("t"), "\"value_as_string\":\"2023-11-14T22:23:20.000Z\"");
+        cases.put(AggregationBuilders.max("m").field("t").format("yyyy-MM-dd HH:mm").timeZone(tokyo), "\"value_as_string\":\"2023-11-15 07:23\"");
+        Script same = new Script("doc['t'].value.toInstant().toEpochMilli()");
+        cases.put(AggregationBuilders.max("m").field("t").script(same), "\"value_as_string\":\"2023-11-14T22:23:20.000Z\"");
+        cases.put(AggregationBuilders.max("m").field("t").script(same).format("yyyy-MM-dd"), "\"value_as_string\":\"2023-11-14\"");
+        cases.put(AggregationBuilders.max("m").field("year").script(new Script("_value")), "\"value_as_string\":\"2023\"");
+        Script number = new Script("doc['l'].value");
+        cases.put(AggregationBuilders.max("m").script(number).userValueTypeHint(ValueType.DATE), "\"value_as_string\":\"1970-01-01T00:00:00.008Z\"");
+        cases.put(AggregationBuilders.stats("m").script(number).userValueTypeHint(ValueType.DATE).format("yyyy-MM"), "\"max_as_string\":\"1970-01\"");
+        cases.put(AggregationBuilders.max("m").script(number).userValueTypeHint(ValueType.LONG).format("0.0"), "\"value_as_string\":\"8.0\"");
+        cases.put(AggregationBuilders.max("m").script(number).userValueTypeHint(ValueType.BOOLEAN).format("0.0"), "\"value_as_string\":\"true\"");
+        cases.put(AggregationBuilders.max("m").field("nope").missing("2001-02-03").userValueTypeHint(ValueType.DATE), "\"value_as_string\":\"2001-02-03T00:00:00.000Z\"");
+        cases.put(AggregationBuilders.max("m").field("nope").missing(1).userValueTypeHint(ValueType.BOOLEAN), "\"value_as_string\":\"true\"");
+        cases.put(AggregationBuilders.range("m").field("nope").missing("5").userValueTypeHint(ValueType.DATE).addUnboundedFrom(4), "\"doc_count\":3");
+        cases.put(AggregationBuilders.percentiles("m").field("t").percentiles(100).format("yyyy-MM"), "\"100.0_as_string\":\"2023-11\"");
+        cases.put(AggregationBuilders.percentiles("m").field("t").percentiles(100).percentilesConfig(hdr).format("yyyy-MM"), "\"100.0_as_string\":\"2023-11\"");
+        cases.put(AggregationBuilders.sum("m").field("l").format("0.00"), "\"value_as_string\":\"17.00\"");
+        cases.put(AggregationBuilders.avg("m").field("n").format("0.0"), "\"value_as_string\":\"2.0\"");
+        cases.put(AggregationBuilders.stats("m").field("l").format("#.0"), "\"max_as_string\":\"8.0\"");
+        cases.put(AggregationBuilders.percentileRanks("m", new double[] { 8 }).field("l").format("0.0"), "\"8.0_as_string\":\"");
+        cases.forEach((metric, text) -> {
+            String shown = search(new SearchSourceBuilder().size(0).aggregation(metric), TABLE, OTHER).response().toString();
+            assertTrue(metric + " gives " + shown, shown.contains(text));
+        });
+        // Without a format a number has no text, nor has a date where no document gives one.
+        for (SearchSourceBuilder none : List.of(
+            new SearchSourceBuilder().size(0).aggregation(AggregationBuilders.max("m").field("l")),
+            new SearchSourceBuilder().size(0).query(QueryBuilders.termQuery("l", 99)).aggregation(AggregationBuilders.max("m").field("t"))
+        )) {
+            String shown = search(none, TABLE, OTHER).response().toString();
+            assertFalse(shown, shown.contains("as_string"));
+        }
+    }
+
+    /** A key that is a date prints in its field's format or the request's, one that is a number only in the request's, as do a range's ends. */
+    public void testAKeyPrintsInItsFormat() {
+        index(TABLE, List.of("{\"t\":1700000000810,\"l\":7,\"d\":1.5}", "{\"t\":1700000600000,\"l\":8,\"d\":2.25,\"year\":978307200000}"));
+        index(OTHER, List.of("{\"t\":1690000000000,\"l\":2}"));
+        Script number = new Script("doc['l'].value");
+        Map<AggregationBuilder, String> cases = new LinkedHashMap<>();
+        cases.put(AggregationBuilders.terms("m").field("t"), "\"key\":1690000000000,\"key_as_string\":\"2023-07-22T04:26:40.000Z\"");
+        cases.put(AggregationBuilders.terms("m").field("t").format("yyyy-MM"), "\"key\":1700000000810,\"key_as_string\":\"2023-11\"");
+        cases.put(AggregationBuilders.terms("m").field("year"), "\"key\":978307200000,\"key_as_string\":\"2001\"");
+        cases.put(AggregationBuilders.terms("m").field("l").format("0.0"), "\"key\":7,\"key_as_string\":\"7.0\"");
+        cases.put(AggregationBuilders.terms("m").field("d").format("0.00"), "\"key\":1.5,\"key_as_string\":\"1.50\"");
+        cases.put(AggregationBuilders.terms("m").script(number).userValueTypeHint(ValueType.LONG).format("0.0"), "\"key\":7,\"key_as_string\":\"7.0\"");
+        cases.put(AggregationBuilders.terms("m").script(number).userValueTypeHint(ValueType.DATE), "\"key\":7,\"key_as_string\":\"1970-01-01T00:00:00.007Z\"");
+        cases.put(AggregationBuilders.significantTerms("m").field("t").minDocCount(1), "\"key\":1700000600000,\"key_as_string\":\"2023-11-14T22:23:20.000Z\"");
+        cases.put(AggregationBuilders.significantTerms("m").field("l").minDocCount(1).format("0.0"), "\"key\":8,\"key_as_string\":\"8.0\"");
+        cases.put(AggregationBuilders.range("m").field("l").format("0.0").addUnboundedTo(8).addUnboundedFrom(8), "\"key\":\"*-8.0\",\"to\":8.0,\"to_as_string\":\"8.0\"");
+        cases.put(AggregationBuilders.range("m").script(number).userValueTypeHint(ValueType.DATE).format("yyyy").addUnboundedTo(8), "\"key\":\"*-1970\",\"to\":8.0,\"to_as_string\":\"1970\"");
+        cases.forEach((level, text) -> {
+            String shown = search(new SearchSourceBuilder().size(0).query(QueryBuilders.rangeQuery("l").gte(level.getType().equals("significant_terms") ? 8 : 0)).aggregation(level), TABLE, OTHER)
+                .response()
+                .toString();
+            assertTrue(level + " gives " + shown, shown.contains(text));
+        });
+        assertEquals("7.0", ((Terms) run(AggregationBuilders.terms("m").field("l").format("0.0"))).getBuckets().get(0).getKeyAsString());
+        for (AggregationBuilder plain : List.of(AggregationBuilders.terms("m").field("l"), AggregationBuilders.terms("m").script(number).format("0.0"), AggregationBuilders.terms("m").script(number).userValueTypeHint(ValueType.STRING).format("0.0"))) {
+            String shown = search(new SearchSourceBuilder().size(0).aggregation(plain), TABLE, OTHER).response().toString();
+            assertFalse(shown, shown.contains("as_string"));
+        }
     }
 
     /** The whole search over {@code tables}, each an index of its own, reduced and rendered as the response stock sends. */
@@ -230,6 +329,44 @@ public class InfinoStatsMetricTests extends OpenSearchTestCase {
         assertStats(t.getBucketByKey("b").getAggregations().get("s"), 2, 4, 4, 8);
     }
 
+    /** A script beside a field runs once for each value of the field: never on a document without one, and where it has several only for what reads a repeated value as one. */
+    public void testAScriptBesideAFieldNeedsItsValue() {
+        index(TABLE, List.of("{\"l\":7,\"g\":\"a\"}", "{\"l\":8,\"g\":\"a\"}", "{\"l\":9}", "{\"n\":[1,2],\"l\":4}"));
+        Script other = new Script("doc['l'].value");
+        assertStats((Stats) run(AggregationBuilders.stats("s").field("g").script(other)), 2, 7, 8, 15);
+        assertStats((Stats) run(AggregationBuilders.stats("s").field("g").script(other).missing(5)), 4, 5, 8, 25);
+        Terms t = (Terms) run(AggregationBuilders.terms("t").field("g").script(other));
+        assertEquals(List.of("7", "8"), t.getBuckets().stream().map(Terms.Bucket::getKeyAsString).sorted().toList());
+        CompositeAggregation c = (CompositeAggregation) run(AggregationBuilders.composite("c", List.of(new TermsValuesSourceBuilder("k").field("g").script(other).missingBucket(true))));
+        assertEquals("{null=2, 7=1, 8=1}", c.getBuckets().stream().collect(Collectors.toMap(b -> String.valueOf(b.getKey().get("k")), b -> b.getDocCount(), (x, y) -> x, LinkedHashMap::new)).toString());
+        for (AggregationBuilder several : List.of(
+            AggregationBuilders.sum("s").field("n").script(other),
+            AggregationBuilders.max("s").field("n").script(new Script("_value + 1")),
+            AggregationBuilders.composite("s", List.of(new HistogramValuesSourceBuilder("k").field("n").script(other).interval(1)))
+        )) {
+            InfinoAggregationProcessor.Unsupported e = expectThrows(InfinoAggregationProcessor.Unsupported.class, () -> run(several));
+            assertTrue(e.getMessage(), e.getMessage().contains("with a script beside [n]"));
+        }
+        // Two documents have the field, one of them several times.
+        index(TABLE, List.of("{\"n\":3,\"l\":6}"));
+        assertEquals(6, ((Max) run(AggregationBuilders.max("m").field("n").script(other))).getValue(), 0);
+        assertEquals(4, ((Min) run(AggregationBuilders.min("m").field("n").script(other))).getValue(), 0);
+        assertEquals(2, ((Cardinality) run(AggregationBuilders.cardinality("m").field("n").script(other))).getValue());
+        for (AggregationBuilder once : List.of(
+            AggregationBuilders.terms("b").field("n").script(other),
+            AggregationBuilders.histogram("b").field("n").script(other).interval(2).minDocCount(1),
+            AggregationBuilders.range("b").field("n").script(other).addRange(4, 5).addRange(6, 7)
+        )) {
+            assertEquals(once.getName(), List.of(1L, 1L), ((MultiBucketsAggregation) run(once)).getBuckets().stream().map(MultiBucketsAggregation.Bucket::getDocCount).toList());
+        }
+        assertEquals(3, ((Missing) run(AggregationBuilders.missing("m").field("n").script(other))).getDocCount());
+        // Another field's name may hold the word a script reads the field's own value by.
+        InfinoNative.dropTable(TABLE);
+        InfinoNative.ensureTable(TABLE, "{\"properties\":{\"n\":{\"type\":\"long\"},\"n_value\":{\"type\":\"long\"}}}");
+        index(TABLE, List.of("{\"n\":[1,2],\"n_value\":4}"));
+        assertEquals(4, ((Max) run(AggregationBuilders.max("m").field("n").script(new Script("doc['n_value'].value")))).getValue(), 0);
+    }
+
     /** A missing value stands in for a document that gives none, and a script's values are read as a field's are. */
     public void testMissingAndScript() {
         index(TABLE, List.of("{\"l\":3}", "{\"l\":7}", "{\"g\":\"a\"}"));
@@ -243,14 +380,98 @@ public class InfinoStatsMetricTests extends OpenSearchTestCase {
         );
     }
 
-    /** A date's values are not summed, as an avg's or a sum's are not. */
-    public void testADateIsRefused() {
-        index(TABLE, List.of("{\"t\":\"2026-01-01T00:00:00Z\"}"));
-        InfinoAggregationProcessor.Unsupported e = expectThrows(
-            InfinoAggregationProcessor.Unsupported.class,
-            () -> run(AggregationBuilders.stats("s").field("t"))
-        );
-        assertEquals("[infino] aggregation [s] cannot sum a date field", e.getMessage());
+    /** A value's rank is the rows below it and half of those equal to it, whatever the values are, under a bucket too and when parts are added up. */
+    public void testPercentileRanksAreExact() throws IOException {
+        for (int n = 0; n < 30; n++) {
+            double base = randomFrom(0.0, 109.1875, -5.5, 1048576.0, 1.7e15);
+            double step = randomFrom(0.25, 1.0, 1000.0);
+            int kinds = randomFrom(1, 3, 100);
+            double[][] rows = new double[2][];
+            InternalAggregation[] parts = new InternalAggregation[2];
+            double[] asked = IntStream.range(0, between(1, 12)).mapToDouble(i -> base + step * between(-1, kinds + 1)).toArray();
+            asked[0] = Math.nextUp(base);
+            AggregationBuilder ranks = AggregationBuilders.percentileRanks("r", asked).field("d");
+            for (int p = 0; p < 2; p++) {
+                InfinoNative.dropTable(TABLE);
+                InfinoNative.ensureTable(TABLE, MAPPING);
+                rows[p] = IntStream.range(0, between(1, 300)).mapToDouble(i -> base + step * (randomBoolean() ? 0 : between(0, kinds))).toArray();
+                index(TABLE, Arrays.stream(rows[p]).mapToObj(v -> "{\"g\":\"a\",\"d\":" + v + "}").toList());
+                parts[p] = run(ranks);
+                assertRanks(rows[p], asked, parts[p]);
+                assertRanks(rows[p], asked, ((Terms) run(AggregationBuilders.terms("t").field("g").subAggregation(ranks))).getBuckets().get(0).getAggregations().get("r"));
+                parts[p] = copyWriteable(parts[p], InfinoServices.namedWriteableRegistry(), InfinoPercentileRanks::new);
+            }
+            double[] all = DoubleStream.concat(Arrays.stream(rows[0]), Arrays.stream(rows[1])).toArray();
+            assertRanks(all, asked, parts[0].reduce(List.of(parts), InternalAggregation.ReduceContext.forPartialReduction(null, null, () -> PipelineAggregator.PipelineTree.EMPTY)));
+        }
+    }
+
+    private static void assertRanks(double[] rows, double[] asked, Aggregation ranks) {
+        for (double value : asked) {
+            assertEquals(Arrays.toString(rows) + " at " + value, rank(rows, value), ((PercentileRanks) ranks).percent(value), 1e-9);
+        }
+    }
+
+    /** The two zeros are one value, the largest double has a rank too, and each value of a document counts. */
+    public void testPercentileRanksOfZerosTheLargestDoubleAndSeveralValues() {
+        index(TABLE, List.of("{\"d\":-0.0}", "{\"d\":-0.0}", "{\"d\":0.0}", "{\"d\":0.0}", "{\"d\":3}", "{\"d\":-3}", "{\"n\":[1,2,2]}", "{\"n\":[2,3]}"));
+        for (double zero : new double[] { 0.0, -0.0 }) {
+            PercentileRanks ranks = (PercentileRanks) run(AggregationBuilders.percentileRanks("r", new double[] { zero }).field("d"));
+            assertEquals(50, ranks.percent(zero), 0);
+            assertEquals(50, ranks.percent(-zero), 0);
+        }
+        assertEquals(50, ((PercentileRanks) run(AggregationBuilders.percentileRanks("r", new double[] { 2 }).field("n"))).percent(2), 0);
+        index(OTHER, Stream.concat(Stream.of("1"), Collections.nCopies(4, "" + Double.MAX_VALUE).stream()).map(v -> "{\"d\":" + v + "}").toList());
+        double[] asked = { 1, Double.MAX_VALUE, Double.MAX_VALUE };
+        InfinoSearch.Searched searched = search(new SearchSourceBuilder().size(0).aggregation(AggregationBuilders.percentileRanks("r", asked).field("d")), OTHER);
+        assertTrue(searched.response().toString(), searched.response().toString().contains("\"r\":{\"values\":{\"1.0\":10.0,\"1.7976931348623157E308\":60.0"));
+    }
+
+    /** Stock's own parts merge with the plugin's: one of an empty bucket changes no count, and one with rows leaves the digests to answer. */
+    public void testPercentileRanksMergeWithStocksParts() {
+        index(TABLE, Stream.concat(Stream.of("{\"l\":3}"), Collections.nCopies(9, "{\"l\":5}").stream()).toList());
+        double[] asked = { 5, 7 };
+        InternalAggregation ours = run(AggregationBuilders.percentileRanks("r", asked).field("l"));
+        InternalAggregation.ReduceContext partial = InternalAggregation.ReduceContext.forPartialReduction(null, null, () -> PipelineAggregator.PipelineTree.EMPTY);
+        TDigestState held = new TDigestState(100);
+        InternalAggregation stock = new InternalTDigestPercentileRanks("r", asked, held, true, DocValueFormat.RAW, Map.of());
+        // The last digit is stock's too.
+        assertEquals(55.00000000000001, ((PercentileRanks) ours.reduce(List.of(ours, stock), partial)).percent(5), 0);
+        IntStream.range(0, 30).forEach(i -> held.add(9));
+        for (List<InternalAggregation> parts : List.of(List.of(ours, stock), List.of(stock, ours))) {
+            assertEquals(12.5, ((PercentileRanks) parts.get(0).reduce(parts, partial)).percent(5), 12.5);
+        }
+    }
+
+    private static double rank(double[] rows, double value) {
+        return Arrays.stream(rows).map(v -> v < value ? 1 : v == value ? 0.5 : 0).sum() * 100 / rows.length;
+    }
+
+    /** Many dates of a group add up exactly: as doubles, their sum would lose milliseconds from about five thousand on. */
+    public void testManyDatesAddUpExactly() {
+        int rows = 20_000;
+        long at = 1_700_000_001_001L;
+        index(TABLE, Collections.nCopies(rows, "{\"g\":\"a\",\"t\":" + at + "}"));
+        index(OTHER, Collections.nCopies(rows, "{\"g\":\"a\",\"t\":[" + at + "," + at + "]}"));
+        for (String table : List.of(TABLE, OTHER)) {
+            AggregationBuilder groups = AggregationBuilders.terms("g").field("g").subAggregation(AggregationBuilders.stats("s").field("t"));
+            Terms found = search(new SearchSourceBuilder().size(0).aggregation(groups), table).response().getAggregations().get("g");
+            Stats stats = found.getBuckets().get(0).getAggregations().get("s");
+            assertEquals(at, stats.getAvg(), 0.0);
+            assertEquals((double) (at * stats.getCount()), stats.getSum(), 0.0);
+        }
+    }
+
+    /** A date is summed and averaged by its epoch milliseconds, each value of a document that gives several. */
+    public void testADateIsReadAsItsMilliseconds() {
+        long far = 5_000_000_000_000L;
+        index(TABLE, List.of("{\"t\":" + far + "}", "{\"t\":" + (far + 2) + "}", "{\"l\":1}"));
+        assertStats((Stats) run(AggregationBuilders.stats("s").field("t")), 2, far, far + 2, 2.0 * far + 2);
+        assertEquals(far + 1, ((Avg) run(AggregationBuilders.avg("a").field("t"))).getValue(), 0.0);
+        assertEquals(2.0 * far + 2, ((Sum) run(AggregationBuilders.sum("u").field("t"))).getValue(), 0.0);
+        index(OTHER, List.of("{\"t\":[1000,3000]}", "{\"t\":8000}", "{\"l\":1}"));
+        SearchSourceBuilder several = new SearchSourceBuilder().size(0).aggregation(AggregationBuilders.stats("s").field("t"));
+        assertStats(search(several, OTHER).response().getAggregations().get("s"), 3, 1000, 8000, 12_000);
     }
 
     /**

@@ -858,7 +858,10 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
     /** A shard's part of an aggregation the coordinating node answers, as it travels to that node (see {@link InfinoExactAggregation}). */
     @Override
     public List<NamedWriteableRegistry.Entry> getNamedWriteables() {
-        return List.of(new NamedWriteableRegistry.Entry(InternalAggregation.class, InfinoExactAggregation.NAME, InfinoExactAggregation::new));
+        return List.of(
+            new NamedWriteableRegistry.Entry(InternalAggregation.class, InfinoExactAggregation.NAME, InfinoExactAggregation::new),
+            new NamedWriteableRegistry.Entry(InternalAggregation.class, InfinoPercentileRanks.NAME, InfinoPercentileRanks::new)
+        );
     }
 
     /** The node services arrive by injection (see {@link InfinoServices}). */

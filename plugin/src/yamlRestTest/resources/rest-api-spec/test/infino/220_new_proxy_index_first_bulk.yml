@@ -28,6 +28,8 @@ teardown:
 
 ---
 "A first bulk with a tiny timeout never lands in a new proxy index's shard":
+  - skip:
+      features: default_shards
   - do:
       bulk:
         timeout: 1ms

@@ -545,6 +545,8 @@
 
 ---
 "SQL reads a data stream across a rollover, as a search does":
+  - skip:
+      features: default_shards
   - do:
       indices.put_index_template:
         name: sql-ds-template
