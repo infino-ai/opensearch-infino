@@ -6,12 +6,14 @@ package org.opensearch.infino;
 
 import org.apache.logging.log4j.Logger;
 import org.opensearch.ExceptionsHelper;
+import org.opensearch.OpenSearchSecurityException;
 import org.opensearch.OpenSearchStatusException;
 import org.opensearch.action.ActionRequest;
 import org.opensearch.action.DocWriteRequest;
 import org.opensearch.action.DocWriteResponse;
 import org.opensearch.action.UnavailableShardsException;
 import org.opensearch.action.bulk.BulkAction;
+import org.opensearch.action.bulk.BulkItemRequest;
 import org.opensearch.action.bulk.BulkItemResponse;
 import org.opensearch.action.bulk.BulkRequest;
 import org.opensearch.action.bulk.BulkResponse;
@@ -249,7 +251,35 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
             }
         };
         Map<UpdateRequest, Integer> retriesLeft = Collections.synchronizedMap(new IdentityHashMap<>());
-        toPrimaries(bulk, clusters, proceed, System.nanoTime() + bulk.timeout().nanos(), retriesLeft, cast);
+        long start = System.nanoTime();
+        long deadline = start + bulk.timeout().nanos();
+        // A merge reads the document, and one that changes nothing is answered without a
+        // write, so the caller's right to the items is checked first; the shard would only
+        // check it for the write a merge ends in.
+        Map<ShardId, Exception> refusals = new HashMap<>();
+        InfinoItemPermissions.writes(itemsByShard(bulk, merged), refusals::put, listener::onFailure, () -> {
+            if (refusals.isEmpty()) {
+                toPrimaries(bulk, clusters, proceed, deadline, retriesLeft, cast);
+                return;
+            }
+            List<String> concrete = concreteIndices(clusters.state(), bulk);
+            BulkItemResponse[] items = new BulkItemResponse[merged.length];
+            List<Integer> allowed = new ArrayList<>();
+            for (int slot = 0; slot < merged.length; slot++) {
+                Exception refusal = merged[slot] == null ? null : refusals.get(merged[slot]);
+                if (refusal == null) {
+                    allowed.add(slot);
+                } else {
+                    items[slot] = failure(slot, bulk.requests().get(slot), merged[slot].getIndexName(), refusal);
+                }
+            }
+            if (allowed.isEmpty()) {
+                finish(items, start, cast);
+                return;
+            }
+            ActionListener<BulkResponse> rest = slotted(bulk, concrete, allowed, items, new AtomicInteger(1), start, cast);
+            toPrimaries(partOf(bulk, allowed), clusters, proceed, deadline, retriesLeft, rest);
+        });
     }
 
     /**
@@ -838,7 +868,15 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
         Runnable instead
     ) {
         List<String> missing = missingIndices(clusters, bulk, answered);
-        Served served = (concrete, infino) -> dispatch(bulk, concrete, infino, answered, writes, tables, clusters, listener);
+        Served served = (concrete, infino) -> InfinoItemPermissions.writes(
+            itemsByIndex(bulk, concrete, infino, answered),
+            (shard, refusal) -> refuseItemsOf(shard.getIndexName(), refusal, bulk, concrete, answered),
+            listener::onFailure,
+            () -> {
+                refuseRestricted(infino.keySet(), bulk, concrete, answered);
+                dispatch(bulk, concrete, infino, answered, writes, tables, clusters, listener);
+            }
+        );
         Runnable serve = () -> serveCreated(bulk, clusters, missing, answered, served, instead, listener::onFailure);
         if (missing.isEmpty()) {
             try {
@@ -851,6 +889,69 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
         // The creations answer on a cluster-state or transport thread: the bulk goes on on the write
         // pool, as the stock bulk does once its indices are created, and a failure of its own answers it.
         createMissing(missing, bulk, answered, () -> InfinoServices.fork(ThreadPool.Names.WRITE, listener::onFailure, serve));
+    }
+
+    /**
+     * The items of {@code bulk} not yet {@code answered} that write to an index
+     * of {@code infino}, by the one shard of that index, as
+     * {@link InfinoItemPermissions#writes} takes them.
+     */
+    private static Map<ShardId, List<BulkItemRequest>> itemsByIndex(
+        BulkRequest bulk,
+        List<String> concrete,
+        Map<String, IndexMetadata> infino,
+        BulkItemResponse[] answered
+    ) {
+        ShardId[] shards = new ShardId[answered.length];
+        for (int slot = 0; slot < shards.length; slot++) {
+            IndexMetadata md = answered[slot] == null ? infino.get(concrete.get(slot)) : null;
+            shards[slot] = md == null ? null : new ShardId(md.getIndex(), 0);
+        }
+        return itemsByShard(bulk, shards);
+    }
+
+    /**
+     * Refuse the items not yet {@code answered} that write to an index the
+     * security plugin restricts for this user by document, field or mask: a
+     * write reads the document it replaces or merges into and puts fields the
+     * rule hides, so under a rule it is refused rather than served outside
+     * the rule. The bulk's other items go on.
+     */
+    private static void refuseRestricted(Collection<String> infino, BulkRequest bulk, List<String> concrete, BulkItemResponse[] answered) {
+        for (String name : infino) {
+            Exception refusal;
+            try {
+                refusal = InfinoAccess.rules(name, "write").unrestricted()
+                    ? null
+                    : InfinoAccess.refused("a write to " + name + " under a document, field or masking rule is not served");
+            } catch (OpenSearchSecurityException e) {
+                // Rules that cannot be read refuse the index's items as well.
+                refusal = e;
+            }
+            if (refusal != null) {
+                refuseItemsOf(name, refusal, bulk, concrete, answered);
+            }
+        }
+    }
+
+    /** Answer each item not yet {@code answered} that writes to {@code index}, under whatever name it gives it, with {@code cause}. */
+    private static void refuseItemsOf(String index, Exception cause, BulkRequest bulk, List<String> concrete, BulkItemResponse[] answered) {
+        for (int slot = 0; slot < answered.length; slot++) {
+            if (answered[slot] == null && index.equals(concrete.get(slot))) {
+                answered[slot] = failure(slot, bulk.requests().get(slot), index, cause);
+            }
+        }
+    }
+
+    /** The items of {@code bulk} by their shard in {@code shards}, which holds one per slot, or null for an item left out. */
+    private static Map<ShardId, List<BulkItemRequest>> itemsByShard(BulkRequest bulk, ShardId[] shards) {
+        Map<ShardId, List<BulkItemRequest>> items = new LinkedHashMap<>();
+        for (int slot = 0; slot < shards.length; slot++) {
+            if (shards[slot] != null) {
+                items.computeIfAbsent(shards[slot], k -> new ArrayList<>()).add(new BulkItemRequest(slot, bulk.requests().get(slot)));
+            }
+        }
+        return items;
     }
 
     /** How {@link #serveCreated} hands a bulk on to its indices ({@link #dispatch} but in a unit test). */
@@ -1882,10 +1983,7 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
     /**
      * The Infino-backed indices a bulk's items write to (the concrete names
      * {@link #concreteIndices} gave, one per slot), by name; empty when none
-     * is. A write to one the security plugin restricts for this user by
-     * document, field or mask is refused: a write reads the document it
-     * replaces or merges into and puts fields the rule hides, so under a rule
-     * it is refused whole rather than served outside the rule.
+     * is.
      */
     static Map<String, IndexMetadata> infinoIndices(ClusterService clusters, List<String> concrete) {
         Map<String, IndexMetadata> infino = new LinkedHashMap<>();
@@ -1894,11 +1992,6 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
             // An index in shard mode takes its writes through its shard's engine, as any index does.
             if (md != null && InfinoPlugin.inProxyMode(md.getSettings())) {
                 infino.put(name, md);
-            }
-        }
-        for (String name : infino.keySet()) {
-            if (!InfinoAccess.rules(name, "write").unrestricted()) {
-                throw InfinoAccess.refused("a write to " + name + " under a document, field or masking rule is not served");
             }
         }
         return infino;

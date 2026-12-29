@@ -96,7 +96,26 @@ public class InfinoMultiGetActionFilter implements ActionFilter {
         // A refresh first may wait out the hosted service's read window: on the
         // generic pool, which grows with demand, never holding a thread of the get pool.
         String pool = mget.refresh() ? ThreadPool.Names.GENERIC : ThreadPool.Names.GET;
-        InfinoServices.fork(pool, listener::onFailure, () -> serve(mget, state, layout, arrival, 0, listener));
+        // The right to a multi-get says nothing of the indices its items name: each is checked, and one refused fails its items alone.
+        Exception[] failed = layout.failed();
+        Set<String> read = new LinkedHashSet<>();
+        for (int i = 0; i < failed.length; i++) {
+            if (failed[i] == null) {
+                read.add(indexOf(layout, mget, i));
+            }
+        }
+        InfinoItemPermissions.reads(read, (index, refusal) -> {
+            for (int i = 0; i < failed.length; i++) {
+                if (failed[i] == null && index.equals(indexOf(layout, mget, i))) {
+                    failed[i] = refusal;
+                }
+            }
+        }, listener::onFailure, () -> InfinoServices.fork(pool, listener::onFailure, () -> serve(mget, state, layout, arrival, 0, listener)));
+    }
+
+    /** The name of the index the item at {@code slot} reads, as {@code layout} resolved it. */
+    private static String indexOf(Layout layout, MultiGetRequest mget, int slot) {
+        return layout.indices().get(mget.getItems().get(slot).index()).getIndex().getName();
     }
 
     /**
