@@ -654,12 +654,32 @@ final class InfinoDynamicMapping {
         ActionListener<Map<String, IndexMetadata>> then,
         Runnable next
     ) {
+        awaitMappings(clusters.state(), atLeast, deadline, clusters, infino, then, next);
+    }
+
+    /**
+     * {@link #awaitMappings(Map, long, ClusterService, Map, ActionListener, Runnable)}
+     * from {@code seen}, the state the mappings are checked against. The wait
+     * starts from that same state, so a mapping this node applies between the
+     * check and the wait is a change it sees at once. Started from the state
+     * at the time of the wait, it would already hold that mapping, and only
+     * the next change of any kind, or the bulk's timeout, would end the wait.
+     */
+    static void awaitMappings(
+        ClusterState seen,
+        Map<String, Long> atLeast,
+        long deadline,
+        ClusterService clusters,
+        Map<String, IndexMetadata> infino,
+        ActionListener<Map<String, IndexMetadata>> then,
+        Runnable next
+    ) {
         Runnable onWritePool = () -> InfinoServices.fork(ThreadPool.Names.WRITE, then::onFailure, next);
         Map<String, Long> versions;
         synchronized (atLeast) {
             versions = Map.copyOf(atLeast);
         }
-        if (versions.isEmpty() || applied(clusters.state(), versions)) {
+        if (versions.isEmpty() || applied(seen, versions)) {
             onWritePool.run();
             return;
         }
@@ -673,7 +693,7 @@ final class InfinoDynamicMapping {
             return;
         }
         ThreadContext context = InfinoServices.threadContext();
-        ClusterStateObserver observer = new ClusterStateObserver(clusters, TimeValue.timeValueNanos(left), log, context);
+        ClusterStateObserver observer = new ClusterStateObserver(seen, clusters, TimeValue.timeValueNanos(left), log, context);
         observer.waitForNextChange(new ClusterStateObserver.Listener() {
             @Override
             public void onNewClusterState(ClusterState state) {
