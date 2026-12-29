@@ -182,8 +182,8 @@
       count:
         index: other-proxy
   - match: { count: 0 }
-  # Under a field rule a write is refused item by item, not as a whole bulk: the same caller's
-  # item for an index they may write under no rule goes in.
+  # Under a field rule a write is refused item by item, not as a whole bulk, by the index's own
+  # name and through its alias: the same caller's item for an index they may write under no rule goes in.
   - do:
       indices.create:
         index: flsfree-proxy
@@ -198,9 +198,12 @@
           - { tag: z, n: 6 }
           - index: { _index: flsfree-proxy, _id: "6" }
           - { n: 6 }
+          - index: { _index: secb-proxy-alias, _id: "7" }
+          - { tag: z, n: 7 }
   - match: { errors: true }
   - match: { items.0.index.status: 403 }
   - match: { items.1.index.status: 201 }
+  - match: { items.2.index.status: 403 }
   - do:
       count:
         index: secb-proxy
@@ -212,6 +215,151 @@
   - do:
       indices.delete:
         index: secb-proxy,secb-shard,other-proxy,flsfree-proxy
+
+---
+"Security: a shard-mode bulk of updates over several shards is checked by each item's own shard":
+  - skip:
+      features: headers
+  - do:
+      indices.create:
+        index: secb-shards
+        body:
+          settings: { index.infino.mode: shard, number_of_shards: 2, number_of_replicas: 0 }
+          mappings: { properties: { tag: { type: keyword }, secret: { type: keyword }, n: { type: long } } }
+  - do:
+      indices.create:
+        index: flsfree-shards
+        body:
+          settings: { index.infino.mode: shard, number_of_shards: 2, number_of_replicas: 0 }
+          mappings: { properties: { n: { type: long } } }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index: { _index: secb-shards, _id: "1" }
+          - { secret: alpha, n: 1 }
+          - index: { _index: secb-shards, _id: "2" }
+          - { secret: alpha, n: 1 }
+          - index: { _index: secb-shards, _id: "3" }
+          - { secret: alpha, n: 1 }
+          - index: { _index: secb-shards, _id: "4" }
+          - { secret: alpha, n: 1 }
+          - index: { _index: flsfree-shards, _id: "1" }
+          - { n: 1 }
+          - index: { _index: flsfree-shards, _id: "2" }
+          - { n: 1 }
+          - index: { _index: flsfree-shards, _id: "3" }
+          - { n: 1 }
+          - index: { _index: flsfree-shards, _id: "4" }
+          - { n: 1 }
+  - match: { errors: false }
+  # The ids fall on both shards of each index, so the updates below are checked as more than one shard's.
+  - do:
+      search:
+        index: secb-shards
+        preference: _shards:0
+  - gt: { hits.total.value: 0 }
+  - lt: { hits.total.value: 4 }
+  - do:
+      search:
+        index: flsfree-shards
+        preference: _shards:0
+  - gt: { hits.total.value: 0 }
+  - lt: { hits.total.value: 4 }
+  # A reader's updates are refused on every shard, and no document changes.
+  - do:
+      headers: { Authorization: "Basic YnVsa19yZWFkZXI6YWRtaW4=" }
+      bulk:
+        refresh: true
+        body:
+          - update: { _index: secb-shards, _id: "1" }
+          - { doc: { n: 2 } }
+          - update: { _index: secb-shards, _id: "2" }
+          - { doc: { n: 2 } }
+          - update: { _index: secb-shards, _id: "3" }
+          - { doc: { n: 2 } }
+          - update: { _index: secb-shards, _id: "4" }
+          - { doc: { n: 2 } }
+  - match: { errors: true }
+  - match: { items.0.update.status: 403 }
+  - match: { items.1.update.status: 403 }
+  - match: { items.2.update.status: 403 }
+  - match: { items.3.update.status: 403 }
+  - do:
+      count:
+        index: secb-shards
+        body: { query: { term: { n: 1 } } }
+  - match: { count: 4 }
+  # Under a field rule the updates of the ruled index are refused on each of its shards, and those of
+  # an index under no rule, on the same shard numbers, go in.
+  - do:
+      headers: { Authorization: "Basic YnVsa19mbHNfdXNlcjphZG1pbg==" }
+      bulk:
+        refresh: true
+        body:
+          - update: { _index: secb-shards, _id: "1" }
+          - { doc: { n: 3 } }
+          - update: { _index: flsfree-shards, _id: "1" }
+          - { doc: { n: 3 } }
+          - update: { _index: secb-shards, _id: "2" }
+          - { doc: { n: 3 } }
+          - update: { _index: flsfree-shards, _id: "2" }
+          - { doc: { n: 3 } }
+          - update: { _index: secb-shards, _id: "3" }
+          - { doc: { n: 3 } }
+          - update: { _index: flsfree-shards, _id: "3" }
+          - { doc: { n: 3 } }
+          - update: { _index: secb-shards, _id: "4" }
+          - { doc: { n: 3 } }
+          - update: { _index: flsfree-shards, _id: "4" }
+          - { doc: { n: 3 } }
+  - match: { errors: true }
+  - match: { items.0.update.error.reason: /field|FLS/ }
+  - match: { items.1.update.status: 200 }
+  - match: { items.2.update.error.reason: /field|FLS/ }
+  - match: { items.3.update.status: 200 }
+  - match: { items.4.update.error.reason: /field|FLS/ }
+  - match: { items.5.update.status: 200 }
+  - match: { items.6.update.error.reason: /field|FLS/ }
+  - match: { items.7.update.status: 200 }
+  - do:
+      count:
+        index: secb-shards
+        body: { query: { term: { n: 1 } } }
+  - match: { count: 4 }
+  - do:
+      count:
+        index: flsfree-shards
+        body: { query: { term: { n: 3 } } }
+  - match: { count: 4 }
+  # A caller who may write the index updates it on every shard.
+  - do:
+      headers: { Authorization: "Basic YnVsa193cml0ZXI6YWRtaW4=" }
+      bulk:
+        refresh: true
+        body:
+          - update: { _index: secb-shards, _id: "1" }
+          - { doc: { n: 4 } }
+          - update: { _index: secb-shards, _id: "2" }
+          - { doc: { n: 4 } }
+          - update: { _index: secb-shards, _id: "3" }
+          - { doc: { n: 4 } }
+          - update: { _index: secb-shards, _id: "4" }
+          - { doc: { n: 4 } }
+  - match: { errors: false }
+  - do:
+      count:
+        index: secb-shards
+        body: { query: { term: { n: 4 } } }
+  - match: { count: 4 }
+  - do:
+      get:
+        index: secb-shards
+        id: "1"
+  - match: { _source.secret: alpha }
+  - do:
+      indices.delete:
+        index: secb-shards,flsfree-shards
 
 ---
 "Security: a multi-get reads only the indices the caller may read, in either mode":

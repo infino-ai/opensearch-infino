@@ -8,6 +8,7 @@ import org.opensearch.OpenSearchSecurityException;
 import org.opensearch.action.ActionRequest;
 import org.opensearch.action.IndicesRequest;
 import org.opensearch.action.bulk.BulkItemRequest;
+import org.opensearch.action.bulk.BulkShardResponse;
 import org.opensearch.action.delete.DeleteRequest;
 import org.opensearch.action.index.IndexRequest;
 import org.opensearch.action.support.ActionFilter;
@@ -35,6 +36,8 @@ public class InfinoItemPermissionsTests extends OpenSearchTestCase {
     private static final String MARK = "set-by-a-filter";
 
     private final List<String> asked = new ArrayList<>();
+    /** What each check answered, as a filter that reads the response sees it. */
+    private final List<ActionResponse> answered = new ArrayList<>();
     private TestThreadPool pool;
     private ThreadContext context;
 
@@ -52,7 +55,11 @@ public class InfinoItemPermissionsTests extends OpenSearchTestCase {
         super.tearDown();
     }
 
-    /** Checks through a filter that refuses every request over an index named {@code closed}. */
+    /**
+     * Checks through a filter that refuses every request over an index named
+     * {@code closed}, fails every one over {@code broken} other than by a
+     * refusal, and reads the response of every other.
+     */
     private void bind(boolean securityRuns) {
         ActionFilter filter = new ActionFilter() {
             @Override
@@ -73,8 +80,13 @@ public class InfinoItemPermissionsTests extends OpenSearchTestCase {
                 context.putTransient(MARK, index);
                 if (index.equals("closed")) {
                     listener.onFailure(new OpenSearchSecurityException("no permissions"));
+                } else if (index.equals("broken")) {
+                    listener.onFailure(new IllegalStateException("the filter broke"));
                 } else {
-                    chain.proceed(task, action, request, listener);
+                    chain.proceed(task, action, request, ActionListener.wrap(response -> {
+                        answered.add(response);
+                        listener.onResponse(response);
+                    }, listener::onFailure));
                 }
             }
         };
@@ -131,6 +143,35 @@ public class InfinoItemPermissionsTests extends OpenSearchTestCase {
             throw new IllegalStateException("then failed");
         });
         assertEquals(List.of("then failed"), failures);
+    }
+
+    public void testABulkCheckAnswersWithAnEmptyResponseOfTheStockShardType() {
+        bind(true);
+        List<String> ran = new ArrayList<>();
+        InfinoItemPermissions.writes(items("open"), (s, e) -> fail("refused"), e -> fail(e.toString()), () -> ran.add("then"));
+        assertEquals(List.of("then"), ran);
+        assertEquals(1, answered.size());
+        BulkShardResponse response = (BulkShardResponse) answered.get(0);
+        assertEquals("open", response.getShardId().getIndexName());
+        assertEquals(0, response.getResponses().length);
+    }
+
+    public void testAFailureOtherThanARefusalFailsTheWholeRequest() {
+        bind(true);
+        List<String> told = new ArrayList<>();
+        InfinoItemPermissions.writes(
+            items("closed", "broken", "open"),
+            (s, e) -> told.add("refused " + s.getIndexName()),
+            e -> told.add("failed: " + e.getMessage()),
+            () -> told.add("then")
+        );
+        assertEquals("every index is still asked", 3, asked.size());
+        assertEquals(List.of("failed: the filter broke"), told);
+    }
+
+    public void testOnlyASecurityExceptionIsARefusal() {
+        assertTrue(InfinoItemPermissions.isRefusal(new OpenSearchSecurityException("no permissions")));
+        assertFalse(InfinoItemPermissions.isRefusal(new IllegalStateException("the filter broke")));
     }
 
     public void testNothingIsAskedWhereTheSecurityPluginDoesNotRun() {
