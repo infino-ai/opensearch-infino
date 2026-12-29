@@ -91,6 +91,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -104,6 +105,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.function.IntFunction;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -242,6 +244,11 @@ public final class InfinoSearch {
             long nowMillis
         ) {
             this(table, cols, query, sorts, vector, postWhere, collapse, searchAfter, scriptFields, access, nowMillis, null);
+        }
+
+        /** This plan over the rows of {@code query} instead of its own. */
+        Plan searching(Translation query) {
+            return new Plan(table, cols, query, sorts, vector, postWhere, collapse, searchAfter, scriptFields, access, nowMillis, required);
         }
 
         List<String> orderBy() {
@@ -645,6 +652,11 @@ public final class InfinoSearch {
 
     /** The plan for a request under {@code access}; throws naming the first clause the table cannot serve. */
     static Plan plan(String table, SearchSourceBuilder source, long nowMillis, InfinoAccess access) {
+        return plan(table, source, nowMillis, access, new InfinoRowReads(builders(source)));
+    }
+
+    /** As the plan above, with {@code reads} those of the request's aggregations, shared by the tables of one search. */
+    private static Plan plan(String table, SearchSourceBuilder source, long nowMillis, InfinoAccess access, InfinoRowReads reads) {
         if (source.suggest() != null) {
             throw new IllegalArgumentException("[infino] suggest is not served by the table");
         }
@@ -795,7 +807,7 @@ public final class InfinoSearch {
             }
         }
         Plan plan = new Plan(table, cols, query, sorts, vector, postWhere, collapse, searchAfter, scriptFields, access, nowMillis);
-        InfinoAggregationProcessor.check(builders(source), plan);
+        reads.check(plan);
         return plan;
     }
 
@@ -1279,6 +1291,20 @@ public final class InfinoSearch {
     }
 
     /**
+     * The page's rows from {@code all}, every row the query keeps in the
+     * page's order, those from {@code sourceFrom} on with their sources where
+     * a hit needs one. Read again as any page is when one lost its source.
+     */
+    private static List<Map<String, Object>> hitRowsOf(List<Map<String, Object>> all, Plan plan, SearchSourceBuilder source, int fetch, int sourceFrom) {
+        if (!wantsSource(source)) {
+            return all;
+        }
+        Iterator<List<Map<String, Object>>> first = List.of(all).iterator();
+        Supplier<List<Map<String, Object>>> choose = () -> first.hasNext() ? first.next() : chosenRows(plan, source, fetch, false, false, new int[1]);
+        return sourcedRows(choose, rows -> withSources(plan.table(), rows, sourceFrom, fetch), fetch, new int[1]);
+    }
+
+    /**
      * The rows {@code choose} reads, each given its source by {@code source}.
      * A row deleted between the two reads has no source left and drops out:
      * the page is then read again, up to {@link #SOURCE_REREADS} times, and
@@ -1587,6 +1613,25 @@ public final class InfinoSearch {
         int sourceFrom,
         boolean deferFill
     ) {
+        return page(index, plan, source, count, capTotal, resumed, sourceFrom, deferFill, fetch -> null);
+    }
+
+    /**
+     * As {@link #page(Index, Plan, SearchSourceBuilder, boolean, boolean, boolean, int, boolean)}.
+     * For how many rows the page reaches, {@code allRows} gives every row the
+     * query keeps in the page's order, or null to have the page read its own.
+     */
+    static Page page(
+        Index index,
+        Plan plan,
+        SearchSourceBuilder source,
+        boolean count,
+        boolean capTotal,
+        boolean resumed,
+        int sourceFrom,
+        boolean deferFill,
+        IntFunction<List<Map<String, Object>>> allRows
+    ) {
         final int from = Math.max(0, source.from());
         final int size = source.size() < 0 ? DEFAULT_SIZE : source.size();
         final int fetch = from + size;
@@ -1628,10 +1673,12 @@ public final class InfinoSearch {
             && q.principal() == null
             && !InfinoQueryTranslator.ALL.equals(q.where())
             && !InfinoNative.mayMatch(plan.table(), q.where());
+        // The page's order needs no sequence number, version, score or later page here.
+        List<Map<String, Object>> all = ruledOut || size == 0 || plan.vector() != null || numbered || resumed ? null : allRows.apply(fetch);
         // Otherwise, when a short page cannot be its own total, the exact total
         // and the page are separate engine calls, neither waiting on the other:
         // the total is counted on another thread while the page is read.
-        CompletableFuture<Long> beside = !ruledOut && countsBeside(plan, exact, count, size, firstCount)
+        CompletableFuture<Long> beside = !ruledOut && all == null && countsBeside(plan, exact, count, size, firstCount)
             ? InfinoServices.beside(() -> total(plan, cap))
             : null;
         // The exact total, when it is read before the page.
@@ -1679,6 +1726,9 @@ public final class InfinoSearch {
             } else if (ruledOut) {
                 rows = List.of();
                 counted = 0L;
+            } else if (all != null) {
+                rows = hitRowsOf(all, plan, source, fetch, deferred ? fetch : unsourcedRows);
+                counted = (long) all.size();
             } else {
                 CountedRows read = countedRows(
                     firstCount,
@@ -4148,6 +4198,14 @@ public final class InfinoSearch {
      */
     record IndexAnswer(Plan plan, Page page, InfinoAggregationProcessor.Counted counted, InfinoAggregationProcessor.KeptRows kept, boolean early) {}
 
+    /** An index's plan, with how many rows its query keeps; null rows where that is not known. */
+    private record PlanCount(Plan plan, Long rows) {
+        /** {@code plan} with its rows counted, where the engine does so without a statement. */
+        static PlanCount of(Plan plan) {
+            return new PlanCount(plan, plan.vector() == null ? InfinoAggregationProcessor.countWithNoStatement(plan) : null);
+        }
+    }
+
     /**
      * {@code read} applied to each of {@code indices} (or one value for each)
      * by the calling thread and those the node's {@link InfinoPlugin#SEARCH_POOL}
@@ -4559,6 +4617,9 @@ public final class InfinoSearch {
                 perIndexBuilders.add(b);
             }
         }
+        InfinoRowReads allReads = new InfinoRowReads(builders);
+        InfinoRowReads perIndexReads = overAll.isEmpty() ? allReads : new InfinoRowReads(perIndexBuilders);
+        InfinoRowReads overAllReads = new InfinoRowReads(overAll);
         List<Plan> readPlans = new ArrayList<>();
         // The rows the indices read match, each counted by its own aggregations
         // below: the population of an aggregation over all of them (overAll).
@@ -4581,19 +4642,34 @@ public final class InfinoSearch {
         // about 100 time-rotated indices, 1 to 3 of which hold the rows.
         // A scroll's first page skips them too: each index still reads its own page of hits.
         boolean skipsEmpty = indices.size() > 1 && InfinoAggregationProcessor.emptyAddsNothing(perIndexBuilders);
-        // Leave a hit page's order as on main: an unscored short page is its
-        // own total, and a scored page counts first. That total also says
-        // whether the index is empty, so an unscored non-empty index pays no
-        // count before its hits. A size-0 request has no page to give the
-        // total and counts each index below.
+        // An unscored short page is its own total, and a scored page counts
+        // first. That total also says whether the index is empty, so an
+        // unscored non-empty index pays no count before its hits. A size-0
+        // request has no page to give the total and counts each index below.
         AtomicInteger keptCount = new AtomicInteger();
         AtomicBoolean droppedRows = new AtomicBoolean();
         // A scroll resumes each index from the last hit read of it, so it reads them all.
         InfinoPageReach reach = indices.size() > 1 && scrollId == null && after == null ? InfinoPageReach.of(source) : null;
         List<Index> order = reach == null ? indices : reach.inReadingOrder(indices, tableOf);
+        // Rows are kept for an aggregation over every index only while all of them fit, so a search
+        // like one whose rows did not fit counts them in every table before it reads any.
+        Map<Index, PlanCount> counts = new HashMap<>();
+        if (!overAll.isEmpty()) {
+            Function<Index, Plan> planOf = index -> plan(tableOf.apply(index), source, now, accessOf.apply(index), allReads);
+            Plan first = planOf.apply(read.get(0));
+            counts.put(read.get(0), new PlanCount(first, null));
+            if (InfinoAggregationProcessor.countsFirst(allReads, first)) {
+                List<PlanCount> counted = eachIndex(read, index -> PlanCount.of(planOf.apply(index)));
+                for (int i = 0; i < read.size(); i++) {
+                    counts.put(read.get(i), counted.get(i));
+                }
+            }
+        }
+        boolean keepable = InfinoAggregationProcessor.mayKeep(counts.values().stream().map(PlanCount::rows).toList());
         List<IndexAnswer> answered = eachIndex(order, index -> {
             SearchSourceBuilder perIndex = after == null || after.get(index) == null ? source : withSearchAfter(source, after.get(index));
-            Plan plan = plan(tableOf.apply(index), perIndex, now, accessOf.apply(index));
+            PlanCount before = perIndex == source ? counts.get(index) : null;
+            Plan plan = before != null ? before.plan() : plan(tableOf.apply(index), perIndex, now, accessOf.apply(index), allReads);
             if (after != null && plan.ranksByScore()) {
                 throw new IllegalArgumentException(SCORE_SORT_SCROLL);
             }
@@ -4608,6 +4684,14 @@ public final class InfinoSearch {
             // from this one's last hits (the cursor below).
             // One index's window is cut from its own page (merge): the hits before it need no source.
             int sourceFrom = indices.size() == 1 ? Math.max(0, perIndex.from()) : 0;
+            // Only an aggregation over every index reads the rows again, once all indices are read.
+            boolean keeps = keepable
+                && !droppedRows.get()
+                && overAllReads.any(plan, true)
+                && !InfinoAggregationProcessor.keptTooMuch(allReads, plan);
+            InfinoRowReads reading = keeps ? allReads : perIndexReads;
+            // The rows read for the page and the aggregations at once.
+            AtomicReference<InfinoAggregationProcessor.KeptRows> inOrder = new AtomicReference<>();
             Page page = reach != null && reach.rulesOut(plan) ? countedOnly(plan, perIndex) : page(
                 index,
                 plan,
@@ -4616,30 +4700,40 @@ public final class InfinoSearch {
                 scrollId == null && !sharedTotal,
                 after != null,
                 sourceFrom,
-                deferFill && indices.size() > 1
+                deferFill && indices.size() > 1,
+                fetch -> {
+                    if (sharedTotal) {
+                        inOrder.set(InfinoAggregationProcessor.readInPageOrder(reading, perIndexReads, keeps, plan, memory, fetch));
+                    }
+                    return inOrder.get() == null ? null : inOrder.get().rows();
+                }
             );
             if (reach != null) {
                 reach.add(plan, page.hits());
             }
             InfinoAggregationProcessor.Counted counted = null;
-            InfinoAggregationProcessor.KeptRows kept = null;
-            // Only an aggregation over every index reads the rows again, once all indices are read.
-            boolean keeps = !droppedRows.get()
-                && InfinoAggregationProcessor.anyRowComputed(overAll, plan, true)
-                && !InfinoAggregationProcessor.keptTooMuch(builders, plan);
-            Collection<AggregationBuilder> reading = keeps ? builders : perIndexBuilders;
+            InfinoAggregationProcessor.KeptRows kept = inOrder.get();
             if (!builders.isEmpty()) {
                 // The rows the query keeps, when the page counted them: aggregations see no post_filter (sharedTotal).
                 Long known = sharedTotal && !countWithAggs ? page.total() : null;
-                // Most indices of a narrow search hold none of its rows, which their statistics often tell.
-                if (known == null && indices.size() > 1 && plan.vector() == null) {
-                    known = InfinoAggregationProcessor.countWithNoStatement(plan);
+                boolean several = indices.size() > 1 && plan.vector() == null;
+                // Rows about to be read count themselves.
+                if (known == null && before != null && (!keepable || before.rows() != null && before.rows() == 0)) {
+                    known = before.rows();
                 }
+                // Most indices of a narrow search hold none of its rows, which their statistics often tell.
+                if (known == null && several) {
+                    known = InfinoAggregationProcessor.countFromStatistics(plan);
+                }
+                // Reading a small index's rows counts them too.
                 if (known == null && skipsEmpty && plan.vector() == null) {
-                    kept = InfinoAggregationProcessor.countedByReading(reading, perIndexBuilders, keeps, plan, memory);
+                    kept = InfinoAggregationProcessor.countedByReading(reading, perIndexReads, keeps, plan, memory);
                 }
                 if (known == null && kept != null) {
                     known = (long) kept.rows().size();
+                }
+                if (known == null && several) {
+                    known = InfinoAggregationProcessor.countWithNoStatement(plan);
                 }
                 if (known == null && skipsEmpty && plan.vector() == null) {
                     // The aggregations take the same rows as their total: count them once here,
@@ -4700,7 +4794,8 @@ public final class InfinoSearch {
         if (droppedRows.get()) {
             // An aggregation over every index needs the rows of all of them, so the rest are no use.
             memory.release(answers.stream().map(IndexAnswer::kept).toList());
-            answers.forEach(answer -> InfinoAggregationProcessor.rememberKeptTooMuch(builders, answer.plan()));
+            answers.forEach(answer -> InfinoAggregationProcessor.rememberKeptTooMuch(allReads, answer.plan()));
+            InfinoAggregationProcessor.rememberCountsFirst(allReads, answers.get(indices.indexOf(read.get(0))).plan());
             answers = answers.stream().map(a -> new IndexAnswer(a.plan(), a.page(), a.counted(), null, a.early())).toList();
         }
         for (int i = 0; i < indices.size(); i++) {
@@ -4753,7 +4848,7 @@ public final class InfinoSearch {
         }
         if (!overAll.isEmpty()) {
             // Past either bound some were dropped, and none is read again.
-            List<InfinoAggregationProcessor.KeptRows> overAllKept = droppedRows.get() ? null : readKept;
+            List<InfinoAggregationProcessor.KeptRows> overAllKept = !keepable || droppedRows.get() ? null : readKept;
             addOverAll(aggs, overAll, builders, read, readPlans, accessOf, readTotal, readRows, overAllKept, memory);
         }
         InternalAggregations reduced = null;

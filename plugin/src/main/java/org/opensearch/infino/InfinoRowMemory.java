@@ -52,6 +52,12 @@ final class InfinoRowMemory implements Releasable {
         return true;
     }
 
+    /** Charges {@code bytes} of rows no statement can stand in for; the breaker's own error when it has no room. */
+    void chargeOrBreak(long bytes) {
+        breaker.addEstimateBytesAndMaybeBreak(bytes, "<infino_aggregation_rows>");
+        charged.addAndGet(bytes);
+    }
+
     /**
      * Whether the request breaker and the parent breaker over all of them have {@code bytes} free. A breaker counts
      * each charge it refuses as a trip, and a search answered by statements instead should count none.

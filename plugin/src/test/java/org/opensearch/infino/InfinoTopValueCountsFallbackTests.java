@@ -31,7 +31,8 @@ import java.util.Set;
  */
 public class InfinoTopValueCountsFallbackTests extends OpenSearchTestCase {
 
-    private static final String TABLE = "top_value_counts_fallback";
+    /** A table of each test's own: that a column has too many values to count is remembered by table for a while. */
+    private final String table = "top_value_counts_fallback_" + randomAlphaOfLength(8).toLowerCase(Locale.ROOT);
     /** Documents without the field, counted in the total but in no bucket. */
     private static final int WITHOUT_TAG = 3;
     /** How many distinct counts the values cycle through, so many values tie. */
@@ -66,14 +67,14 @@ public class InfinoTopValueCountsFallbackTests extends OpenSearchTestCase {
                 throw e.getCause();
             }
         }));
-        InfinoNative.dropTable(TABLE);
-        InfinoNative.ensureTable(TABLE, "{\"properties\":{\"tag\":{\"type\":\"keyword\"}}}");
+        InfinoNative.dropTable(table);
+        InfinoNative.ensureTable(table, "{\"properties\":{\"tag\":{\"type\":\"keyword\"}}}");
     }
 
     @Override
     public void tearDown() throws Exception {
         try {
-            InfinoNative.dropTable(TABLE);
+            InfinoNative.dropTable(table);
         } finally {
             InfinoNative.useLib(null);
             super.tearDown();
@@ -81,7 +82,7 @@ public class InfinoTopValueCountsFallbackTests extends OpenSearchTestCase {
     }
 
     /** {@code distinct} values, value i in 1 + (i mod 7) documents, and a few documents without the field. */
-    private static void index(int distinct) {
+    private void index(int distinct) {
         List<String> sources = new ArrayList<>();
         for (int i = 0; i < distinct; i++) {
             for (int n = 0; n <= i % COUNT_CYCLE; n++) {
@@ -95,7 +96,7 @@ public class InfinoTopValueCountsFallbackTests extends OpenSearchTestCase {
         for (int i = 0; i < ids.length; i++) {
             ids[i] = Integer.toString(i);
         }
-        assertEquals(ids.length, InfinoNative.indexBatch(TABLE, ids, sources.toArray(new String[0]), ids.length).ok());
+        assertEquals(ids.length, InfinoNative.indexBatch(table, ids, sources.toArray(new String[0]), ids.length).ok());
     }
 
     /** What a terms aggregation answers: total, each bucket's key and count, the rest and the error bound. */
@@ -104,8 +105,8 @@ public class InfinoTopValueCountsFallbackTests extends OpenSearchTestCase {
     private Answer run(int size) {
         TermsAggregationBuilder agg = AggregationBuilders.terms("t").field("tag").size(size);
         SearchSourceBuilder source = new SearchSourceBuilder().size(0).aggregation(agg);
-        InfinoSearch.Plan plan = InfinoSearch.plan(TABLE, source, System.currentTimeMillis());
-        InfinoAggregationProcessor.Counted counted = new InfinoAggregationProcessor(new Index(TABLE, "_na_")).evaluate(List.of(agg), plan, null);
+        InfinoSearch.Plan plan = InfinoSearch.plan(table, source, System.currentTimeMillis());
+        InfinoAggregationProcessor.Counted counted = new InfinoAggregationProcessor(new Index(table, "_na_")).evaluate(List.of(agg), plan, null);
         StringTerms terms = (StringTerms) counted.aggregations().get("t");
         List<String> buckets = new ArrayList<>();
         for (StringTerms.Bucket b : terms.getBuckets()) {

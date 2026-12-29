@@ -50,7 +50,7 @@ final class InfinoRangeField {
     private static final String UTC_MILLIS = "'Timestamp(Millisecond, Some(\"UTC\"))'";
 
     /** The greatest whole number a double holds exactly, with every whole number below it: 2^53. */
-    private static final long EXACT_DOUBLE_INTEGER = 1L << 53;
+    static final long EXACT_DOUBLE_INTEGER = 1L << 53;
 
     /** The greatest finite double: what the table keeps a float or double range's missing bound as. */
     private static final double DOUBLE_LIMIT = Double.MAX_VALUE;
@@ -700,8 +700,9 @@ final class InfinoRangeField {
 
         /** The rows with a range reaching the bucket of values from {@code start} up to {@code end}, which it excludes. */
         String reaching(double start, double end) {
-            String s = range.literal(start);
-            String e = range.literal(end);
+            // A bound of whole ranges is the next whole number: a literal of one drops the fraction.
+            String s = range.literal(range.kind == Kind.FLOAT ? start : Math.ceil(start));
+            String e = range.literal(range.kind == Kind.FLOAT ? end : Math.ceil(end));
             return range.pairs(false, (l, h) -> "(" + l + " < " + e + " AND " + h + " >= " + s + ")");
         }
 

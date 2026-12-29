@@ -991,7 +991,7 @@ final class InfinoScriptTranslator {
         if (e instanceof Unary u) {
             Sql v = emit(u.operand(), scope);
             if (u.op().equals("!")) {
-                return new Sql("NOT (" + bool(v).expr() + ")", SqlType.BOOL);
+                return new Sql("(NOT (" + bool(v).expr() + "))", SqlType.BOOL);
             }
             return new Sql("(-" + v.expr() + ")", v.type().isNumeric() ? v.type() : SqlType.FLOAT);
         }

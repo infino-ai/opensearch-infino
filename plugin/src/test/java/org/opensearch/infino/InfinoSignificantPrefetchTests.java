@@ -17,6 +17,7 @@ import org.opensearch.script.Script;
 import org.opensearch.search.SearchModule;
 import org.opensearch.search.aggregations.AggregationBuilder;
 import org.opensearch.search.aggregations.AggregationBuilders;
+import org.opensearch.search.aggregations.BucketOrder;
 import org.opensearch.search.aggregations.InternalAggregation;
 import org.opensearch.search.aggregations.bucket.terms.SignificantStringTerms;
 import org.opensearch.search.aggregations.bucket.terms.SignificantTerms;
@@ -391,7 +392,7 @@ public class InfinoSignificantPrefetchTests extends OpenSearchTestCase {
         AggregationBuilder agg = AggregationBuilders.terms("p")
             .field("p")
             .missing("missing")
-            .subAggregation(AggregationBuilders.terms("tag").field("tag").subAggregation(AggregationBuilders.terms("code").field("code")));
+            .subAggregation(AggregationBuilders.terms("tag").field("tag").subAggregation(codesByStatement()));
         Run r = run(agg, new SearchSourceBuilder());
         String leaf = rowValueStatement(r);
         assertTrue(leaf, leaf.contains("(\"tag\", COALESCE("));
@@ -535,7 +536,7 @@ public class InfinoSignificantPrefetchTests extends OpenSearchTestCase {
                         .field("tag")
                         .size(WIDE_TAGS)
                         .shardSize(WIDE_TAGS)
-                        .subAggregation(AggregationBuilders.terms("code").field("code"))
+                        .subAggregation(codesByStatement())
                 );
             Run r = run(agg, new SearchSourceBuilder());
             String leaf = rowValueStatement(r);
@@ -550,6 +551,14 @@ public class InfinoSignificantPrefetchTests extends OpenSearchTestCase {
                 assertEquals(first.getKey(), List.of(7L % 3), got.get(p).get("t7"));
             }
         }
+    }
+
+    /** A level of codes in the order of a metric, which a statement groups however few the rows. */
+    private static AggregationBuilder codesByStatement() {
+        return AggregationBuilders.terms("code")
+            .field("code")
+            .order(BucketOrder.aggregation("least", true))
+            .subAggregation(AggregationBuilders.min("least").field("code"));
     }
 
     /** The p, tag and code buckets of a terms p, tag, code nesting, by key. */

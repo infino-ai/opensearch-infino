@@ -137,7 +137,7 @@ public class InfinoValuesLayerTests extends OpenSearchTestCase {
         Grouped g = Grouped.terms(t, cols(), TABLE, Leaves.NONE, null, false, NOW);
         Set<String> without = new HashSet<>(names());
         without.remove("f2");
-        assertNull(InfinoAggregationProcessor.readColumns(FROM, List.of(g.keyExpr + " AS k0"), "1=1", List.of(g.source), without));
+        assertNull(InfinoAggregationProcessor.readColumns(FROM, List.of(g.keyExpr + " AS k0"), "TRUE", List.of(g.source), without));
     }
 
     /** Anything the layer cannot be sure of reads every column, as before. */
@@ -154,8 +154,8 @@ public class InfinoValuesLayerTests extends OpenSearchTestCase {
         // The keyword inside a literal or a quoted name is no subquery.
         assertNotNull(InfinoAggregationProcessor.readColumns(FROM, keys, "\"node\" = 'exists'", List.of(g.source), names()));
         // Columns not known.
-        assertNull(InfinoAggregationProcessor.readColumns(FROM, keys, "1=1", List.of(g.source), null));
-        String sql = InfinoAggregationProcessor.groupStatement(keys, "", FROM, "1=1", List.of(g.source), "", null);
+        assertNull(InfinoAggregationProcessor.readColumns(FROM, keys, "TRUE", List.of(g.source), null));
+        String sql = InfinoAggregationProcessor.groupStatement(keys, "", FROM, "TRUE", List.of(g.source), "", null);
         assertTrue(sql, sql.contains("SELECT * EXCLUDE"));
         assertTrue(sql, sql.contains(FROM + " value_layer_0"));
     }
