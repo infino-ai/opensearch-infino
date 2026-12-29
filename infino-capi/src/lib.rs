@@ -48,10 +48,13 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::{c_char, CStr, CString};
+use std::fmt::{Display, Write as _};
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::iter;
+use std::mem;
 use std::net::IpAddr;
+use std::ops::ControlFlow;
 use std::os::raw::{c_int, c_long};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -59,23 +62,26 @@ use std::process;
 use std::ptr;
 use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock, PoisonError, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use datafusion::arrow::compute::{concat_batches, filter_record_batch};
 use datafusion::common::tree_node::TreeNode;
 use datafusion::common::{Column as ColumnRef, DFSchema, ScalarValue};
+use datafusion::logical_expr::simplify::SimplifyContext;
+use datafusion::logical_expr::sqlparser::ast::{visit_expressions, Expr as SqlExpr, ExprWithAlias};
 use datafusion::logical_expr::utils::split_conjunction;
 use datafusion::logical_expr::Operator;
 use datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
+use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::prelude::{cast, col, lit, Expr, SessionContext};
 use infino::arrow_array::{
     new_null_array, Array, BooleanArray, Decimal128Array, Float32Array, Float64Array, Int64Array,
-    LargeListArray, LargeStringArray, ListArray, RecordBatch, StringArray, StructArray,
-    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+    LargeListArray, LargeStringArray, ListArray, RecordBatch, StringArray, StringViewArray,
+    StructArray, TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
     TimestampSecondArray, UInt64Array,
 };
-use infino::arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use infino::arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef, TimeUnit};
 use infino::serde_json::{self, json, Map, Value};
 use infino::{
     connect_with, rows_to_batch, Analyzer, Bm25SearchOptions, BoolMode, ColumnIndex,
@@ -198,14 +204,21 @@ const MAX_UTF8_BYTES_PER_UTF16_UNIT: usize = 3;
 /// at once when there are this many, so predicates that each name a new
 /// value (an id, a moment) do not grow the kept parses without bound.
 const MAX_PARSED_PREDICATES: usize = 4096;
-/// A predicate parsed against one parse schema: that schema, held weakly,
-/// and the parse ([`predicate_expr`]). Held weakly so that the kept parses
-/// never keep a dropped table's schema, or one its mapping has moved past,
-/// alive: on a wide table that schema is far larger than the parse. A `Weak`
-/// keeps its allocation, so another schema cannot take its address while a
-/// parse names it, and an address match is the schema the parse was made
-/// against.
-type ParsedPredicate = (Weak<DFSchema>, Option<Expr>);
+/// The most sets of column types one predicate's expressions are kept for
+/// ([`Predicate`]).
+const MAX_PREDICATE_TYPES: usize = 64;
+/// The most `AND`s and `OR`s of a predicate [`predicate_expr`] reads, as many
+/// as the engine takes in a statement.
+const MAX_CONNECTIVES: usize = 1024;
+/// A predicate is a tree one level deep per `AND` or `OR`, and past this many
+/// levels it is read and dropped on a stack of its own.
+const MAX_CONNECTIVES_ON_CALLER: usize = 64;
+/// Room for [`MAX_CONNECTIVES`] levels, each of which takes under a KiB in a
+/// release build and a few in a debug one.
+const PREDICATE_STACK_BYTES: usize = 16 << 20;
+/// A predicate's expression for each set of columns it was planned over:
+/// those it names, with their types, and none where it does not plan.
+type PlannedPredicate = Vec<(Vec<FieldRef>, Option<Expr>)>;
 /// How Lucene's refusal of a value too long for one term starts
 /// ([`immense_term`]); the plugin answers a reason that starts so as
 /// OpenSearch answers it, an `illegal_argument_exception`.
@@ -723,10 +736,9 @@ pub struct Bridge {
     /// Each table's columns by name as a document's check last read them
     /// ([`Bridge::columns`]), reused while the table's schema is the same.
     columns: RwLock<HashMap<String, Arc<Columns>>>,
-    /// Each table's Arrow schema as the [`DFSchema`] a predicate is parsed
-    /// against ([`Bridge::parse_schema`]), with the schema it was built
-    /// from, reused while the table's schema is that one.
-    parse_schemas: RwLock<HashMap<String, (SchemaRef, Arc<DFSchema>)>>,
+    /// Each table's Arrow schema as a predicate is parsed against it
+    /// ([`Bridge::parse_schema`]), reused while the table's schema is that one.
+    parse_schemas: RwLock<HashMap<String, Arc<ParseSchema>>>,
     /// The tables an index is attached to rather than owns: tables that
     /// existed before the index, declared through `infino_attach_table`.
     /// Such a table is read as it is and never changed: it holds none of
@@ -1237,31 +1249,50 @@ impl Bridge {
         });
     }
 
-    /// `table`'s Arrow schema as the [`DFSchema`] a predicate over it is
-    /// parsed against, kept while the table's schema is the same one: built
-    /// for each call, a schema of a wide table's every column cost more than
-    /// the prune or count the predicate is for.
-    fn parse_schema(
-        &self,
-        name: &str,
-        table: &Supertable,
-    ) -> Result<Arc<DFSchema>, datafusion::error::DataFusionError> {
+    /// `table`'s Arrow schema as a predicate over it is parsed against, kept
+    /// while the table's schema is the same one.
+    fn parse_schema(&self, name: &str, table: &Supertable) -> Arc<ParseSchema> {
         let schema = table.schema();
         let kept = self
             .parse_schemas
             .read()
             .ok()
             .and_then(|all| all.get(name).cloned());
-        if let Some((built_from, parsed)) = kept {
-            if Arc::ptr_eq(&built_from, &schema) {
-                return Ok(parsed);
+        if let Some(kept) = kept {
+            if Arc::ptr_eq(&kept.schema, &schema) {
+                return kept;
             }
         }
-        let parsed = Arc::new(DFSchema::try_from(schema.as_ref().clone())?);
+        let parsed = Arc::new(ParseSchema::new(schema));
         if let Ok(mut all) = self.parse_schemas.write() {
-            all.insert(name.to_string(), (schema, Arc::clone(&parsed)));
+            all.insert(name.to_string(), Arc::clone(&parsed));
         }
-        Ok(parsed)
+        parsed
+    }
+
+    /// Whether `name`'s `column` has a range index, kept with `parsed`: the
+    /// schema document that says so is a copy of every column's description.
+    fn range_indexed(
+        &self,
+        name: &str,
+        parsed: &ParseSchema,
+        column: &str,
+    ) -> Result<bool, InfinoError> {
+        if let Some(columns) = parsed.range_indexed.get() {
+            return Ok(columns.contains(column));
+        }
+        let columns: HashSet<String> = self
+            .conn
+            .schema(name)?
+            .fields()
+            .iter()
+            .filter(|f| matches!(f.index, Some(ColumnIndex::Range)))
+            .map(|f| f.name.clone())
+            .collect();
+        Ok(parsed
+            .range_indexed
+            .get_or_init(|| columns)
+            .contains(column))
     }
 
     /// Drop `name`'s kept handle and keep its schema document: the handle
@@ -4159,6 +4190,17 @@ fn is_text_index(column: &str, index: &Option<ColumnIndex>) -> bool {
     }
 }
 
+/// Whether `index` holds each value as one term, exactly as written.
+fn holds_whole_values(index: &ColumnIndex) -> bool {
+    matches!(
+        index,
+        ColumnIndex::Fts {
+            analyzer: Analyzer::Keyword,
+            ..
+        }
+    )
+}
+
 /// The types a statement reads a column as: from the table, whose scan views
 /// a string no term index covers, and from a search, which reads it as stored.
 fn read_as(dt: &DataType, index: &Option<ColumnIndex>) -> Value {
@@ -5497,7 +5539,9 @@ fn is_not_mapped_yet(why: &str) -> bool {
 
 /// Declare the list columns ([`LIST_SUFFIX`]) the rows need and the table
 /// lacks, each a list of its field's own type, so a list of dates is one of
-/// timestamps rather than of the integers the engine would infer. Whether
+/// timestamps rather than of the integers the engine would infer. The list of
+/// a field indexed as whole values takes the same index, so a table that holds
+/// a value in no list is ruled out as one that holds it in no row is. Whether
 /// the schema changed; a list a batch running beside this one declared
 /// first is no error.
 fn ensure_list_columns(
@@ -5533,6 +5577,16 @@ fn ensure_list_columns(
     }
     if patches.is_empty() {
         return Ok(false);
+    }
+    let declared = bridge.table_schema(name)?;
+    for patch in &mut patches {
+        let field = patch.name.strip_suffix(LIST_SUFFIX);
+        patch.index = declared
+            .fields()
+            .iter()
+            .find(|f| Some(f.name.as_str()) == field)
+            .and_then(|f| f.index.clone())
+            .filter(holds_whole_values);
     }
     let table = bridge.table(name)?;
     let patch = SchemaPatch::new(patches);
@@ -8751,36 +8805,65 @@ fn rows_of(
         .collect())
 }
 
-/// `lookup` of each of `ids`, in their order, in at most
-/// [`GET_MANY_THREADS`] runs at once, each looking up its own run of the
-/// ids one after another: a page of lookups costs about what its slowest
-/// run does. A run rather than a task per id, so the few thousand ids
-/// ahead of an append make a few runs, not a few thousand. The runs go to
-/// the threads [`lookup_pool`] keeps: a warm lookup takes less time than
-/// starting a thread for it, and a search over many tables asks for a few
-/// lookups per table. The first that fails fails the whole call, and a
-/// lookup that panics fails it with `panicked`.
+/// `lookup` of each of `ids`, in their order. While lookups answer from
+/// memory the caller runs them itself, for up to [`CALLER_LOOKUP_TIME`], as
+/// waking a thread costs more than a warm lookup. The rest, and every one
+/// after a call whose lookups waited on storage, run at once on
+/// [`lookup_pool`]. The first that fails fails the whole call, and a lookup
+/// that panics fails it with `panicked`.
 fn side_by_side<T: Send, E: Send>(
     ids: &[&str],
     lookup: impl Fn(&str) -> Result<T, E> + Sync,
     panicked: fn(String) -> E,
 ) -> Result<Vec<T>, E> {
-    let pool = lookup_pool().map_err(panicked)?;
-    let run = ids.len().div_ceil(GET_MANY_THREADS).max(1);
-    let runs: Vec<Result<Vec<T>, E>> = pool.install(|| {
-        ids.par_chunks(run)
-            .map(|chunk| {
-                catch_unwind(AssertUnwindSafe(|| {
-                    chunk.iter().map(|id| lookup(id)).collect()
-                }))
-                .unwrap_or_else(|_| Err(panicked("a lookup panicked".to_string())))
-            })
-            .collect()
-    });
+    /// Whether the last call's lookups waited, of any table: a wrong guess
+    /// costs one lookup that waits before the rest run at once.
+    static WAITED: AtomicBool = AtomicBool::new(true);
+    side_by_side_when(&WAITED, ids, lookup, panicked)
+}
+
+/// [`side_by_side`], with whether the lookups before these waited on storage
+/// in `waited`, which it leaves saying whether these did.
+fn side_by_side_when<T: Send, E: Send>(
+    waited: &AtomicBool,
+    ids: &[&str],
+    lookup: impl Fn(&str) -> Result<T, E> + Sync,
+    panicked: fn(String) -> E,
+) -> Result<Vec<T>, E> {
+    let slow = AtomicBool::new(false);
+    let timed = |id: &str| {
+        let started = Instant::now();
+        let found = catch_unwind(AssertUnwindSafe(|| lookup(id)))
+            .unwrap_or_else(|_| Err(panicked("a lookup panicked".to_string())));
+        if started.elapsed() >= CALLER_LOOKUP_TIME {
+            slow.store(true, Ordering::Relaxed);
+        }
+        found
+    };
     let mut out = Vec::with_capacity(ids.len());
-    for run in runs {
-        out.extend(run?);
+    if !waited.load(Ordering::Relaxed) {
+        let started = Instant::now();
+        for id in ids {
+            out.push(timed(id)?);
+            if started.elapsed() >= CALLER_LOOKUP_TIME {
+                break;
+            }
+        }
     }
+    let rest = &ids[out.len()..];
+    if !rest.is_empty() {
+        let pool = lookup_pool().map_err(panicked)?;
+        let run = rest.len().div_ceil(GET_MANY_THREADS).max(1);
+        let runs: Vec<Result<Vec<T>, E>> = pool.install(|| {
+            rest.par_chunks(run)
+                .map(|chunk| chunk.iter().map(|id| timed(id)).collect())
+                .collect()
+        });
+        for run in runs {
+            out.extend(run?);
+        }
+    }
+    waited.store(slow.into_inner(), Ordering::Relaxed);
     Ok(out)
 }
 
@@ -9174,6 +9257,10 @@ pub unsafe extern "C" fn infino_get_latest(
     .unwrap_or(ptr::null_mut())
 }
 
+/// Longest a call runs lookups on its own thread before it hands the rest to
+/// [`lookup_pool`]. A lookup that takes this long waited on storage: one
+/// answered from memory takes some tens of microseconds.
+const CALLER_LOOKUP_TIME: Duration = Duration::from_millis(1);
 /// Most lookups [`infino_get_many`] runs at once.
 const GET_MANY_THREADS: usize = 16;
 /// Threads [`lookup_pool`] keeps, shared by every call: enough for several
@@ -9191,9 +9278,9 @@ const LOOKUP_THREAD_NAME: &str = "infino-lookup-";
 ///
 /// Each id is looked up as [`infino_get`] looks it up, through the id
 /// column's index. A page of a sorted search reads its sources this way once
-/// its ids are chosen, and the lookups ran one call after another; here they
-/// run side by side, at most [`GET_MANY_THREADS`] at once, so a page costs
-/// about what its slowest lookup does. On a hosted connection, where each
+/// its ids are chosen. Lookups that wait on storage run side by side, at most
+/// [`GET_MANY_THREADS`] at once, so a page costs about what its slowest
+/// lookup does ([`side_by_side`]). On a hosted connection, where each
 /// lookup is a request the service counts against the account's rate, the
 /// ids are read a statement at a time instead ([`hosted_rows`]).
 #[no_mangle]
@@ -9634,27 +9721,46 @@ pub unsafe extern "C" fn infino_sql(h: *mut Bridge, sql: *const c_char) -> *mut 
     .unwrap_or(ptr::null_mut())
 }
 
-/// The rows of `sql` as [`infino_sql`] gives them, or `null` when their JSON
-/// passes `max_bytes`.
+/// The rows of `sql` column by column, as [`columns_within`] writes them:
+/// `*len` bytes, freed with [`infino_free_bytes`]. In their place a string,
+/// with `*len` -1, for an error or, as `null`, for rows past `max_bytes`.
 #[no_mangle]
-pub unsafe extern "C" fn infino_sql_within(
+pub unsafe extern "C" fn infino_sql_columns(
     h: *mut Bridge,
     sql: *const c_char,
     max_bytes: c_int,
+    len: *mut i64,
 ) -> *mut c_char {
     catch_unwind(AssertUnwindSafe(|| {
+        let Some(len) = (unsafe { len.as_mut() }) else {
+            return ptr::null_mut();
+        };
+        *len = -1;
         let (Some(conn), Some(sql)) = (bridge_ref(h), unsafe { cstr(sql) }) else {
             return ptr::null_mut();
         };
-        match conn.query_viewed(sql) {
-            Ok(b) => out_string(
-                batches_to_json_within(&b, max_bytes.max(0) as usize)
-                    .unwrap_or_else(|| "null".to_string()),
-            ),
-            Err(e) => engine_err_json(&e),
+        let batches = match conn.query_viewed(sql) {
+            Ok(b) => b,
+            Err(e) => return engine_err_json(&e),
+        };
+        match columns_within(&batches, max_bytes.max(0) as usize) {
+            Some(bytes) => {
+                *len = bytes.len() as i64;
+                Box::into_raw(bytes.into_boxed_slice()).cast()
+            }
+            None => out_string("null".to_string()),
         }
     }))
     .unwrap_or(ptr::null_mut())
+}
+
+/// Frees the `len` bytes [`infino_sql_columns`] returned.
+#[no_mangle]
+pub unsafe extern "C" fn infino_free_bytes(bytes: *mut c_char, len: i64) {
+    if !bytes.is_null() && len >= 0 {
+        let bytes = ptr::slice_from_raw_parts_mut(bytes.cast::<u8>(), len as usize);
+        unsafe { drop(Box::from_raw(bytes)) };
+    }
 }
 
 /// Run `sql` as [`infino_sql`] does, reading each table's latest commit
@@ -10187,50 +10293,49 @@ pub unsafe extern "C" fn infino_count_where(
         else {
             return ptr::null_mut();
         };
-        let predicates: Vec<String> = match serde_json::from_str(predicates) {
-            Ok(p) => p,
-            Err(e) => return err_json(&format!("predicates: {e}")),
-        };
-        // An attached table is counted by statements, each predicate under
-        // its own WHERE, which lets the scan skip the files the predicate
-        // rules out. The engine's count leans on the range index the plugin
-        // gives its own tables' numbers and dates; a table made elsewhere
-        // has none, and on the hosted service that count is one aggregate
-        // with the predicate in a FILTER clause, read over every row: an
-        // hour of a trillion-row table was counted by reading all of it.
-        if conn.is_attached(name) {
-            return count_where_by_sql(conn, name, &predicates);
-        }
-        let table = match conn.table(name) {
-            Ok(t) => t,
-            Err(e) => return query_err_json(&e),
-        };
-        let schema = match conn.parse_schema(name, &table) {
-            Ok(s) => s,
-            Err(e) => return err_json(&e.to_string()),
-        };
-        // A predicate over another relation (a subquery) is no expression of
-        // this table's columns alone, and the parser plans its subquery
-        // against its own context, not the table's: such counts run as one
-        // statement.
-        // Each predicate as a statement would read it: coerced to the
-        // columns' types, so a date compared with a string literal is a
-        // comparison with a timestamp, which the table counts from its range
-        // index rather than by reading every row.
-        let Some(exprs) = predicates
-            .iter()
-            .map(|p| predicate_expr(p, &schema))
-            .collect::<Option<Vec<_>>>()
-        else {
-            return count_where_by_sql(conn, name, &predicates);
-        };
-        if exprs.iter().any(holds_subquery) {
-            return count_where_by_sql(conn, name, &predicates);
-        }
-        match table.count_where(&exprs) {
-            Ok(counts) => out_string(json!(counts).to_string()),
-            Err(e) => query_err_json(&e),
-        }
+        with_predicate_stack(predicates, || {
+            let predicates: Vec<String> = match serde_json::from_str(predicates) {
+                Ok(p) => p,
+                Err(e) => return err_json(&format!("predicates: {e}")),
+            };
+            // An attached table is counted by statements, each predicate under
+            // its own WHERE, which lets the scan skip the files the predicate
+            // rules out. The engine's count leans on the range index the plugin
+            // gives its own tables' numbers and dates; a table made elsewhere
+            // has none, and on the hosted service that count is one aggregate
+            // with the predicate in a FILTER clause, read over every row: an
+            // hour of a trillion-row table was counted by reading all of it.
+            if conn.is_attached(name) {
+                return count_where_by_sql(conn, name, &predicates);
+            }
+            let table = match conn.table(name) {
+                Ok(t) => t,
+                Err(e) => return query_err_json(&e),
+            };
+            let schema = conn.parse_schema(name, &table);
+            // A predicate over another relation (a subquery) is no expression of
+            // this table's columns alone, and the parser plans its subquery
+            // against its own context, not the table's: such counts run as one
+            // statement.
+            // Each predicate as a statement would read it: coerced to the
+            // columns' types, so a date compared with a string literal is a
+            // comparison with a timestamp, which the table counts from its range
+            // index rather than by reading every row.
+            let Some(exprs) = predicates
+                .iter()
+                .map(|p| predicate_expr(p, &schema))
+                .collect::<Option<Vec<_>>>()
+            else {
+                return count_where_by_sql(conn, name, &predicates);
+            };
+            if exprs.iter().any(holds_subquery) {
+                return count_where_by_sql(conn, name, &predicates);
+            }
+            match table.count_where(&exprs) {
+                Ok(counts) => out_string(json!(counts).to_string()),
+                Err(e) => query_err_json(&e),
+            }
+        })
     }))
     .unwrap_or(ptr::null_mut())
 }
@@ -10324,7 +10429,7 @@ pub unsafe extern "C" fn infino_storage_bytes(h: *mut Bridge, name: *const c_cha
 /// engine counts them from a range index without reading a row; `null`
 /// otherwise, and the caller counts them by a statement that stops reading
 /// at its cap. The engine answers from the index only a predicate that is
-/// one interval of one range-indexed column ([`index_counts`]). For any
+/// one interval of one range-indexed column ([`counted_as_interval`]). For any
 /// other predicate, one column or several, its count is an aggregate over
 /// every row the predicate holds, and nothing stops it early. An attached
 /// table, which has no range index, a predicate that does not parse as an
@@ -10344,40 +10449,40 @@ pub unsafe extern "C" fn infino_count_from_index(
         else {
             return ptr::null_mut();
         };
-        let none = || out_string(Value::Null.to_string());
-        if conn.is_attached(name) {
-            return none();
-        }
-        let range_columns: HashSet<String> = match conn.conn.schema(name) {
-            Ok(schema) => schema
-                .fields()
-                .iter()
-                .filter(|f| matches!(f.index, Some(ColumnIndex::Range)))
-                .map(|f| f.name.clone())
-                .collect(),
-            Err(e) => return query_err_json(&e),
-        };
-        let table = match conn.table(name) {
-            Ok(t) => t,
-            Err(e) => return query_err_json(&e),
-        };
-        let schema = match conn.parse_schema(name, &table) {
-            Ok(s) => s,
-            Err(e) => return err_json(&e.to_string()),
-        };
-        let Some(expr) = predicate_expr(predicate, &schema) else {
-            return none();
-        };
-        if holds_subquery(&expr) || !index_counts(&expr, &range_columns) {
-            return none();
-        }
-        match table.count_where(&[expr]) {
-            Ok(counts) => match counts.first() {
-                Some(count) => out_string(json!(count).to_string()),
-                None => err_json("count_from_index: the engine gave no count"),
-            },
-            Err(e) => query_err_json(&e),
-        }
+        with_predicate_stack(predicate, || {
+            let none = || out_string(Value::Null.to_string());
+            if conn.is_attached(name) {
+                return none();
+            }
+            let table = match conn.table(name) {
+                Ok(t) => t,
+                Err(e) => return query_err_json(&e),
+            };
+            let schema = conn.parse_schema(name, &table);
+            let Some(expr) = predicate_expr(predicate, &schema) else {
+                return none();
+            };
+            if holds_subquery(&expr) {
+                return none();
+            }
+            if !counted_as_interval(&expr) {
+                return none();
+            }
+            if let Some(column) = expr.column_refs().iter().next() {
+                match conn.range_indexed(name, &schema, &column.name) {
+                    Ok(true) => {}
+                    Ok(false) => return none(),
+                    Err(e) => return query_err_json(&e),
+                }
+            }
+            match table.count_where(&[expr]) {
+                Ok(counts) => match counts.first() {
+                    Some(count) => out_string(json!(count).to_string()),
+                    None => err_json("count_from_index: the engine gave no count"),
+                },
+                Err(e) => query_err_json(&e),
+            }
+        })
     }))
     .unwrap_or(ptr::null_mut())
 }
@@ -10404,62 +10509,68 @@ pub unsafe extern "C" fn infino_may_match(
         else {
             return ptr::null_mut();
         };
-        let possible = || out_string(json!(true).to_string());
-        if conn.is_attached(name) {
-            return possible();
-        }
-        // A false here skips a statement, so it must come from the snapshot
-        // that statement would read, not an older one. Over storage the
-        // engine's prune checks the open handle against the table's latest
-        // commit (within the connection's read window) before it reads the
-        // statistics, as a statement does, so rows another connection wrote
-        // are seen and never ruled out. A hosted connection is described
-        // first, from the document it keeps, and its tables rule nothing out.
-        if conn.hosted {
-            if let Err(e) = conn.table_schema(name) {
-                return query_err_json(&e);
+        with_predicate_stack(predicate, || {
+            let possible = || out_string(json!(true).to_string());
+            if conn.is_attached(name) {
+                return possible();
             }
-        }
-        let table = match conn.table(name) {
-            Ok(t) => t,
-            Err(e) => return query_err_json(&e),
-        };
-        let schema = match conn.parse_schema(name, &table) {
-            Ok(s) => s,
-            Err(e) => return err_json(&e.to_string()),
-        };
-        let Some(expr) = predicate_expr(predicate, &schema) else {
-            return possible();
-        };
-        if holds_subquery(&expr) {
-            return possible();
-        }
-        match table.may_match(&expr) {
-            Ok(may) => out_string(json!(may).to_string()),
-            Err(e) => query_err_json(&e),
-        }
+            // A false here skips a statement, so it must come from the snapshot
+            // that statement would read, not an older one. Over storage the
+            // engine's prune checks the open handle against the table's latest
+            // commit (within the connection's read window) before it reads the
+            // statistics, as a statement does, so rows another connection wrote
+            // are seen and never ruled out. A hosted connection is described
+            // first, from the document it keeps, and its tables rule nothing out.
+            if conn.hosted {
+                if let Err(e) = conn.table_schema(name) {
+                    return query_err_json(&e);
+                }
+            }
+            let table = match conn.table(name) {
+                Ok(t) => t,
+                Err(e) => return query_err_json(&e),
+            };
+            let schema = conn.parse_schema(name, &table);
+            let Some(expr) = predicate_expr(predicate, &schema) else {
+                return possible();
+            };
+            if holds_subquery(&expr) {
+                return possible();
+            }
+            match table.may_match(&expr) {
+                Ok(may) => out_string(json!(may).to_string()),
+                Err(e) => query_err_json(&e),
+            }
+        })
     }))
     .unwrap_or(ptr::null_mut())
 }
 
+/// `predicate` as the constant it is when it names no column: the engine counts
+/// every row from the table's manifest for the literal `true`, not for `1=1`.
+fn folded(predicate: Expr) -> Expr {
+    if !predicate.column_refs().is_empty() {
+        return predicate;
+    }
+    let simplifier = ExprSimplifier::new(SimplifyContext::default());
+    simplifier.simplify(predicate.clone()).unwrap_or(predicate)
+}
+
 /// Whether the engine counts `predicate` from a range index with no row
-/// read, as it counts one interval of a column: a conjunction of
-/// comparisons (`=`, `<`, `<=`, `>`, `>=`) and `BETWEEN`s of one column in
-/// `range_columns` (or its cast to a timestamp) against values (expressions
-/// of no column, which the engine folds to literals), and of `IS NOT NULL`
-/// on it. A predicate of no
-/// column is counted without a row too: `1=1` from the index, `1=0` as
-/// nothing. A keyword `=`, a wildcard or an `exists` (no range index), an
-/// `OR`, a `!=` or a second column is read row by row. So is a predicate
-/// the engine would first simplify into the shape (a `NOT` of a
-/// comparison, say): `false` for it only costs the caller its statement.
-fn index_counts(predicate: &Expr, range_columns: &HashSet<String>) -> bool {
-    let columns = predicate.column_refs();
-    let Some(column) = columns.iter().next() else {
-        return true;
-    };
-    if columns.len() > 1 || !range_columns.contains(&column.name) {
-        return false;
+/// read where its column has one, as it counts one interval of a column: a
+/// conjunction of comparisons (`=`, `<`, `<=`, `>`, `>=`) and `BETWEEN`s of
+/// one column (or its cast to a timestamp) against values (expressions of no
+/// column, which the engine folds to literals), and of `IS NOT NULL` on it.
+/// A predicate of no column is counted without a row too: `1=1` from the
+/// index, `1=0` as nothing. A wildcard, an `OR`, a `!=` or a second column is
+/// read row by row. So is a predicate the engine would first simplify into
+/// the shape (a `NOT` of a comparison, say): `false` for it only costs the
+/// caller its statement.
+fn counted_as_interval(predicate: &Expr) -> bool {
+    match predicate.column_refs().len() {
+        0 => return true,
+        1 => {}
+        _ => return false,
     }
     // A date compared with a string is read as the column cast to the
     // literal's timestamp unit, a cast the engine unwraps back to the column
@@ -10538,49 +10649,181 @@ fn count_where_by_sql(conn: &Bridge, name: &str, predicates: &[String]) -> *mut 
 /// coerced to the columns' types, so a date compared with a string literal
 /// is a comparison with a timestamp, which the table counts from its range
 /// index rather than by reading every row. `None` when it does not parse
-/// as an expression of `schema`'s columns.
+/// as an expression of `schema`'s columns. One of no column is the constant it
+/// comes to ([`folded`]).
 ///
-/// A parse is kept per parse schema ([`Bridge::parse_schema`], which is the
-/// same `Arc` while the table's schema is the same) and predicate: a search
-/// over many daily indices hands each table the same few predicates, and
-/// parsing one cost more than the prune it is for. A table whose schema
-/// changes gets a new parse schema, so its predicates are parsed anew.
-fn predicate_expr(predicate: &str, schema: &Arc<DFSchema>) -> Option<Expr> {
-    let key = (Arc::as_ptr(schema) as usize, predicate.to_string());
-    let kept = parsed_predicates()
+/// The text is parsed once, and planned once for each set of types the columns
+/// it names have: a search over many indices hands each table the same few
+/// predicates, and most of those tables hold the columns alike.
+///
+/// Also `None` past [`MAX_CONNECTIVES`]: the statement then answers it, or
+/// refuses it. The caller holds the stack for it ([`with_predicate_stack`]).
+fn predicate_expr(predicate: &str, schema: &ParseSchema) -> Option<Expr> {
+    if connectives_at_most(predicate) > MAX_CONNECTIVES {
+        return None;
+    }
+    let kept = predicates()
         .read()
         .unwrap_or_else(PoisonError::into_inner)
-        .get(&key)
-        .filter(|(parsed_against, _)| ptr::eq(parsed_against.as_ptr(), Arc::as_ptr(schema)))
-        .map(|(_, expr)| expr.clone());
-    if let Some(expr) = kept {
-        return expr;
-    }
-    let expr = parse_predicate(predicate, schema);
-    let mut all = parsed_predicates()
-        .write()
-        .unwrap_or_else(PoisonError::into_inner);
-    if all.len() >= MAX_PARSED_PREDICATES {
-        all.clear();
-    }
-    all.insert(key, (Arc::downgrade(schema), expr.clone()));
-    expr
+        .get(predicate)
+        .cloned();
+    let parsed = kept.unwrap_or_else(|| {
+        let parsed = Arc::new(Predicate::parse(predicate));
+        let mut all = predicates().write().unwrap_or_else(PoisonError::into_inner);
+        if all.len() >= MAX_PARSED_PREDICATES {
+            stacker::grow(PREDICATE_STACK_BYTES, || all.clear());
+        }
+        all.insert(predicate.to_string(), Arc::clone(&parsed));
+        parsed
+    });
+    parsed.over(schema)
 }
 
-/// [`predicate_expr`]'s parse, with nothing kept.
-fn parse_predicate(predicate: &str, schema: &DFSchema) -> Option<Expr> {
-    let expr = predicate_parser().parse_sql_expr(predicate, schema).ok()?;
-    expr.rewrite(&mut TypeCoercionRewriter::new(schema))
-        .map(|t| t.data)
-        .ok()
+/// At least as many `AND`s and `OR`s as `text` holds: every place either is
+/// spelled, in a value or a name too.
+fn connectives_at_most(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let spelled = |word: &[u8]| {
+        bytes
+            .windows(word.len())
+            .filter(|w| w.eq_ignore_ascii_case(word))
+            .count()
+    };
+    spelled(b"and") + spelled(b"or")
 }
 
-/// The parses [`predicate_expr`] keeps, by the address of the parse schema
-/// each was parsed against and the predicate. Each holds that schema, so
-/// its address names no other schema while the parse is kept.
-fn parsed_predicates() -> &'static RwLock<HashMap<(usize, String), ParsedPredicate>> {
-    static PARSED: OnceLock<RwLock<HashMap<(usize, String), ParsedPredicate>>> = OnceLock::new();
-    PARSED.get_or_init(|| RwLock::new(HashMap::new()))
+/// `read`, which handles the predicates of `text` as trees, on a stack that
+/// holds them: a caller's of 1 MiB overflows within the limits of a legal
+/// search, and that ends the process.
+fn with_predicate_stack<T>(text: &str, read: impl FnOnce() -> T) -> T {
+    if connectives_at_most(text) > MAX_CONNECTIVES_ON_CALLER {
+        stacker::grow(PREDICATE_STACK_BYTES, read)
+    } else {
+        read()
+    }
+}
+
+/// A table's Arrow schema, with where each column is by name: finding one in
+/// the schema itself compares every name before it.
+struct ParseSchema {
+    schema: SchemaRef,
+    by_name: HashMap<String, usize>,
+    /// The range-indexed columns, once asked for ([`Bridge::range_indexed`]).
+    range_indexed: OnceLock<HashSet<String>>,
+}
+
+impl ParseSchema {
+    fn new(schema: SchemaRef) -> Self {
+        let by_name = schema
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.name().clone(), i))
+            .collect();
+        Self {
+            schema,
+            by_name,
+            range_indexed: OnceLock::new(),
+        }
+    }
+}
+
+/// A predicate's text parsed, and planned over the tables asked so far.
+struct Predicate {
+    /// None when the text does not parse.
+    ast: Option<ExprWithAlias>,
+    /// The columns it names; None when it may name some another way than
+    /// alone (`table.column`, a subquery), so it is planned over every column.
+    columns: Option<Vec<String>>,
+    planned: RwLock<PlannedPredicate>,
+}
+
+impl Predicate {
+    fn parse(text: &str) -> Self {
+        let state = predicate_parser().state_ref();
+        let state = state.read();
+        let dialect = state.config().options().sql_parser.dialect;
+        let ast = state.sql_to_expr_with_alias(text, &dialect).ok();
+        let columns = ast.as_ref().and_then(|e| named_columns(&e.expr));
+        Self {
+            ast,
+            columns,
+            planned: RwLock::default(),
+        }
+    }
+
+    /// The predicate as an expression over `schema`'s columns.
+    fn over(&self, schema: &ParseSchema) -> Option<Expr> {
+        let Some(names) = &self.columns else {
+            return self.plan(schema.schema.as_ref().clone());
+        };
+        let fields: Vec<FieldRef> = names
+            .iter()
+            .filter_map(|n| schema.by_name.get(n))
+            .map(|&i| Arc::clone(&schema.schema.fields()[i]))
+            .collect();
+        if let Some((_, expr)) = self
+            .planned
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|(over, _)| *over == fields)
+        {
+            return expr.clone();
+        }
+        let expr = self.plan(Schema::new(fields.clone()));
+        let mut planned = self.planned.write().unwrap_or_else(PoisonError::into_inner);
+        if planned.len() >= MAX_PREDICATE_TYPES {
+            planned.clear();
+        }
+        planned.push((fields, expr.clone()));
+        expr
+    }
+
+    fn plan(&self, columns: Schema) -> Option<Expr> {
+        let schema = DFSchema::try_from(columns).ok()?;
+        let state = predicate_parser().state_ref();
+        let expr = state
+            .read()
+            .create_logical_expr_from_sql_expr(self.ast.clone()?, &schema)
+            .ok()?;
+        expr.rewrite(&mut TypeCoercionRewriter::new(&schema))
+            .map(|t| folded(t.data))
+            .ok()
+    }
+}
+
+/// The columns `expr` names, each once; None when it holds a name that is
+/// not a column's alone.
+fn named_columns(expr: &SqlExpr) -> Option<Vec<String>> {
+    let mut names: Vec<String> = Vec::new();
+    let whole = visit_expressions(expr, |e| {
+        match e {
+            SqlExpr::Identifier(ident) => {
+                let name = match ident.quote_style {
+                    Some(_) => ident.value.clone(),
+                    None => ident.value.to_ascii_lowercase(),
+                };
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            SqlExpr::CompoundIdentifier(_)
+            | SqlExpr::CompoundFieldAccess { .. }
+            | SqlExpr::Subquery(_)
+            | SqlExpr::InSubquery { .. }
+            | SqlExpr::Exists { .. } => return ControlFlow::Break(()),
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    });
+    whole.is_continue().then_some(names)
+}
+
+/// The predicates [`predicate_expr`] keeps, by their text.
+fn predicates() -> &'static RwLock<HashMap<String, Arc<Predicate>>> {
+    static PREDICATES: OnceLock<RwLock<HashMap<String, Arc<Predicate>>>> = OnceLock::new();
+    PREDICATES.get_or_init(RwLock::default)
 }
 
 /// The context [`infino_count_where`] parses predicates with: one for the
@@ -10956,17 +11199,7 @@ fn batches_to_json_within(batches: &[RecordBatch], max_bytes: usize) -> Option<S
                 }
                 out.push_str(&json_str(field.name()));
                 out.push(':');
-                // An attached table's view gives a document's source as a
-                // struct of the table's columns: handed over as the JSON
-                // text a source is, as the plugin's own column holds it.
-                let source = (field.name() == SOURCE)
-                    .then(|| batch.column(c).as_any().downcast_ref::<StructArray>())
-                    .flatten();
-                match source {
-                    Some(source) if source.is_null(r) => out.push_str("null"),
-                    Some(source) => out.push_str(&json_str(&attached::object_json(source, r))),
-                    None => out.push_str(&cell_json(batch.column(c).as_ref(), r)),
-                }
+                push_value(&mut out, batch, c, r);
             }
             out.push('}');
             if out.len() > max_bytes {
@@ -10978,69 +11211,229 @@ fn batches_to_json_within(batches: &[RecordBatch], max_bytes: usize) -> Option<S
     Some(out)
 }
 
-fn cell_json(col: &dyn Array, r: usize) -> String {
-    if col.is_null(r) {
-        return "null".into();
+/// How [`columns_within`] writes a column's values: whole numbers.
+const LONGS: u8 = 0;
+/// Strings, each distinct one once.
+const TEXTS: u8 = 1;
+/// Any other type: the JSON array of the values.
+const VALUES: u8 = 2;
+/// The place of a null among a column's distinct strings.
+const NO_TEXT: u32 = u32::MAX;
+
+/// The rows of `batches` column by column, or `None` once their values, a
+/// repeated string counted in every row, pass `max_bytes`. All numbers are
+/// little endian: how many rows and columns (`u32`), then for each column its
+/// name, one of the kinds above (`u8`), and by kind:
+/// - [`LONGS`]: an `i64` a row, then a byte a row, 0 for a null;
+/// - [`TEXTS`]: how many distinct strings (`u32`), each of them, then the
+///   place of each row's among them (`u32`, [`NO_TEXT`] for a null);
+/// - [`VALUES`]: their JSON.
+///
+/// A name, string or JSON is its length in bytes (`u32`), then its UTF-8.
+fn columns_within(batches: &[RecordBatch], max_bytes: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    let schema = batches.first().map(RecordBatch::schema);
+    let fields = schema.iter().flat_map(|s| s.fields().iter());
+    push_count(&mut out, rows);
+    push_count(&mut out, fields.clone().count());
+    let mut left = max_bytes;
+    for (c, field) in fields.enumerate() {
+        push_sized(&mut out, field.name());
+        let columns = batches.iter().map(|b| b.column(c).as_ref());
+        match field.data_type() {
+            DataType::Int64 | DataType::Timestamp(_, _) => {
+                out.push(LONGS);
+                left = left.checked_sub(rows * mem::size_of::<i64>())?;
+                let mut present = Vec::with_capacity(rows);
+                for value in columns.flat_map(longs_of) {
+                    out.extend_from_slice(&value.unwrap_or_default().to_le_bytes());
+                    present.push(u8::from(value.is_some()));
+                }
+                out.append(&mut present);
+            }
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
+                out.push(TEXTS);
+                let mut places: HashMap<&str, u32> = HashMap::new();
+                let mut distinct: Vec<&str> = Vec::new();
+                let mut place_of = Vec::with_capacity(rows);
+                for text in columns.flat_map(texts_of) {
+                    let Some(text) = text else {
+                        place_of.push(NO_TEXT);
+                        continue;
+                    };
+                    left = left.checked_sub(text.len())?;
+                    place_of.push(*places.entry(text).or_insert_with(|| {
+                        distinct.push(text);
+                        distinct.len() as u32 - 1
+                    }));
+                }
+                push_count(&mut out, distinct.len());
+                for text in distinct {
+                    push_sized(&mut out, text);
+                }
+                out.extend(place_of.iter().flat_map(|place| place.to_le_bytes()));
+            }
+            _ => {
+                out.push(VALUES);
+                let mut json = String::from("[");
+                for batch in batches {
+                    for r in 0..batch.num_rows() {
+                        if json.len() > 1 {
+                            json.push(',');
+                        }
+                        push_value(&mut json, batch, c, r);
+                        if json.len() > left {
+                            return None;
+                        }
+                    }
+                }
+                json.push(']');
+                left = left.saturating_sub(json.len());
+                push_sized(&mut out, &json);
+            }
+        }
     }
-    let any = col.as_any();
-    if let Some(a) = any.downcast_ref::<Int64Array>() {
-        return a.value(r).to_string();
-    }
-    if let Some(a) = any.downcast_ref::<UInt64Array>() {
-        return a.value(r).to_string();
-    }
-    if let Some(a) = any.downcast_ref::<Float64Array>() {
-        return a.value(r).to_string();
-    }
-    if let Some(a) = any.downcast_ref::<Float32Array>() {
-        return a.value(r).to_string();
-    }
-    if let Some(a) = any.downcast_ref::<BooleanArray>() {
-        return a.value(r).to_string();
-    }
-    if let Some(a) = any.downcast_ref::<LargeStringArray>() {
-        return json_str(a.value(r));
-    }
-    if let Some(a) = any.downcast_ref::<StringArray>() {
-        return json_str(a.value(r));
-    }
-    if let Some(a) = any.downcast_ref::<TimestampMillisecondArray>() {
-        return a.value(r).to_string();
-    }
-    if let Some(a) = any.downcast_ref::<TimestampMicrosecondArray>() {
-        return (a.value(r) / 1_000).to_string();
-    }
-    if let Some(a) = any.downcast_ref::<TimestampNanosecondArray>() {
-        return (a.value(r) / 1_000_000).to_string();
-    }
-    if let Some(a) = any.downcast_ref::<TimestampSecondArray>() {
-        return (a.value(r) * 1_000).to_string();
-    }
-    // A decimal, the engine's `_id` among them, as its digits in a string: an
-    // id is past what a JSON number holds exactly.
-    if let Some(a) = any.downcast_ref::<Decimal128Array>() {
-        return json_str(&a.value_as_string(r));
-    }
-    // A list column ([`LIST_SUFFIX`]): the values a document gave a field,
-    // each as its element type is handed over.
-    if let Some(a) = any.downcast_ref::<ListArray>() {
-        return list_json(a.value(r).as_ref());
-    }
-    if let Some(a) = any.downcast_ref::<LargeListArray>() {
-        return list_json(a.value(r).as_ref());
-    }
-    // The types only a table made outside the plugin holds.
-    if let Some(value) = attached::narrow_cell_json(col, r) {
-        return value;
-    }
-    "\"<unsupported>\"".into()
+    Some(out)
 }
 
-/// The values of one list cell as a JSON array, each as [`cell_json`] hands
-/// it over (a null value as `null`).
-fn list_json(values: &dyn Array) -> String {
-    let items: Vec<String> = (0..values.len()).map(|i| cell_json(values, i)).collect();
-    format!("[{}]", items.join(","))
+fn push_count(out: &mut Vec<u8>, n: usize) {
+    out.extend_from_slice(&(n as u32).to_le_bytes());
+}
+
+fn push_sized(out: &mut Vec<u8>, text: &str) {
+    push_count(out, text.len());
+    out.extend_from_slice(text.as_bytes());
+}
+
+/// The values of a column of whole numbers, a timestamp in epoch milliseconds.
+fn longs_of(col: &dyn Array) -> Box<dyn Iterator<Item = Option<i64>> + '_> {
+    let any = col.as_any();
+    if let Some(a) = any.downcast_ref::<Int64Array>() {
+        Box::new(a.iter())
+    } else if let Some(a) = any.downcast_ref::<TimestampMillisecondArray>() {
+        Box::new(a.iter())
+    } else if let Some(a) = any.downcast_ref::<TimestampMicrosecondArray>() {
+        Box::new(a.iter().map(|v| v.map(|v| v / 1_000)))
+    } else if let Some(a) = any.downcast_ref::<TimestampNanosecondArray>() {
+        Box::new(a.iter().map(|v| v.map(|v| v / 1_000_000)))
+    } else if let Some(a) = any.downcast_ref::<TimestampSecondArray>() {
+        Box::new(a.iter().map(|v| v.map(|v| v * 1_000)))
+    } else {
+        unreachable!("a column of whole numbers is one of these")
+    }
+}
+
+/// The values of a column of strings.
+fn texts_of(col: &dyn Array) -> Box<dyn Iterator<Item = Option<&str>> + '_> {
+    let any = col.as_any();
+    if let Some(a) = any.downcast_ref::<LargeStringArray>() {
+        Box::new(a.iter())
+    } else if let Some(a) = any.downcast_ref::<StringArray>() {
+        Box::new(a.iter())
+    } else if let Some(a) = any.downcast_ref::<StringViewArray>() {
+        Box::new(a.iter())
+    } else {
+        unreachable!("a column of strings is one of these")
+    }
+}
+
+/// Writes row `r`'s value in column `c` of `batch`. An attached table's view
+/// gives a document's source as a struct of the table's columns: handed over as
+/// the JSON text a source is, as the plugin's own column holds it.
+fn push_value(out: &mut String, batch: &RecordBatch, c: usize, r: usize) {
+    let column = batch.column(c);
+    let source = (batch.schema_ref().field(c).name() == SOURCE)
+        .then(|| column.as_any().downcast_ref::<StructArray>())
+        .flatten();
+    match source {
+        Some(source) if source.is_null(r) => out.push_str("null"),
+        Some(source) => push_text(out, &attached::object_json(source, r)),
+        None => push_cell(out, column.as_ref(), r),
+    }
+}
+
+/// Writes `s` as a JSON string: as it is when no character of it is escaped.
+fn push_text(out: &mut String, s: &str) {
+    if s.bytes().any(|b| b < b' ' || b == b'"' || b == b'\\') {
+        out.push_str(&json_str(s));
+        return;
+    }
+    out.push('"');
+    out.push_str(s);
+    out.push('"');
+}
+
+/// Whether `value` is the zero that sorts before 0: written `-0`, a JSON
+/// reader takes it for a whole number and drops its sign.
+fn is_negative_zero(value: f64) -> bool {
+    value == 0.0 && value.is_sign_negative()
+}
+
+/// Writes the value at `r` of `col` as JSON.
+fn push_cell(out: &mut String, col: &dyn Array, r: usize) {
+    if col.is_null(r) {
+        return out.push_str("null");
+    }
+    let any = col.as_any();
+    let number: &dyn Display = if let Some(a) = any.downcast_ref::<LargeStringArray>() {
+        return push_text(out, a.value(r));
+    } else if let Some(a) = any.downcast_ref::<StringArray>() {
+        return push_text(out, a.value(r));
+    } else if let Some(a) = any.downcast_ref::<Int64Array>() {
+        &a.value(r)
+    } else if let Some(a) = any.downcast_ref::<UInt64Array>() {
+        &a.value(r)
+    } else if let Some(a) = any.downcast_ref::<Float64Array>() {
+        if is_negative_zero(a.value(r)) {
+            return out.push_str("-0.0");
+        }
+        &a.value(r)
+    } else if let Some(a) = any.downcast_ref::<Float32Array>() {
+        if is_negative_zero(a.value(r).into()) {
+            return out.push_str("-0.0");
+        }
+        &a.value(r)
+    } else if let Some(a) = any.downcast_ref::<BooleanArray>() {
+        &a.value(r)
+    } else if let Some(a) = any.downcast_ref::<TimestampMillisecondArray>() {
+        &a.value(r)
+    } else if let Some(a) = any.downcast_ref::<TimestampMicrosecondArray>() {
+        &(a.value(r) / 1_000)
+    } else if let Some(a) = any.downcast_ref::<TimestampNanosecondArray>() {
+        &(a.value(r) / 1_000_000)
+    } else if let Some(a) = any.downcast_ref::<TimestampSecondArray>() {
+        &(a.value(r) * 1_000)
+    } else if let Some(a) = any.downcast_ref::<Decimal128Array>() {
+        // A decimal, the engine's `_id` among them, as its digits in a string:
+        // an id is past what a JSON number holds exactly.
+        return push_text(out, &a.value_as_string(r));
+    } else if let Some(a) = any.downcast_ref::<ListArray>() {
+        // A list column ([`LIST_SUFFIX`]): the values a document gave a field,
+        // each as its element type is handed over.
+        return push_list(out, a.value(r).as_ref());
+    } else if let Some(a) = any.downcast_ref::<LargeListArray>() {
+        return push_list(out, a.value(r).as_ref());
+    } else if let Some(value) = attached::narrow_cell_json(col, r) {
+        // The types only a table made outside the plugin holds.
+        return out.push_str(&value);
+    } else {
+        return out.push_str("\"<unsupported>\"");
+    };
+    write!(out, "{number}").expect("a String takes every write");
+}
+
+/// Writes the values of one list cell as a JSON array, each as [`push_cell`]
+/// hands it over (a null value as `null`).
+fn push_list(out: &mut String, values: &dyn Array) {
+    out.push('[');
+    for i in 0..values.len() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_cell(out, values, i);
+    }
+    out.push(']');
 }
 
 #[cfg(test)]
@@ -11316,14 +11709,38 @@ mod tests {
             Some(vec![Some(10), None, Some(2)]),
             None,
         ]);
-        assert_eq!(cell_json(&numbers, 0), "[10,null,2]");
-        assert_eq!(cell_json(&numbers, 1), "null");
+        let cell = |col: &dyn Array, r: usize| {
+            let mut out = String::new();
+            push_cell(&mut out, col, r);
+            out
+        };
+        assert_eq!(cell(&numbers, 0), "[10,null,2]");
+        assert_eq!(cell(&numbers, 1), "null");
         let mut words = ListBuilder::new(LargeStringBuilder::new());
         words.values().append_value("x \"y\"");
         words.values().append_value("z");
         words.append(true);
         let words = words.finish();
-        assert_eq!(cell_json(&words, 0), r#"["x \"y\"","z"]"#);
+        assert_eq!(cell(&words, 0), r#"["x \"y\"","z"]"#);
+    }
+
+    /// A string is written as the JSON it always was, escaped or not.
+    #[test]
+    fn a_text_is_written_as_json() {
+        for text in [
+            "",
+            "plain",
+            "é 日本",
+            "a\"b",
+            "a\\b",
+            "a\nb",
+            "\u{1}",
+            "\u{7f}",
+        ] {
+            let mut out = String::new();
+            push_text(&mut out, text);
+            assert_eq!(out, json_str(text));
+        }
     }
 
     #[test]
@@ -12619,54 +13036,82 @@ mod tests {
     }
 
     #[test]
-    fn side_by_side_keeps_the_ids_order_and_runs_on_the_lookup_threads() {
+    fn side_by_side_keeps_the_ids_order_and_takes_threads_for_lookups_that_wait() {
         let ids: Vec<String> = (0..100).map(|i| format!("id{i}")).collect();
         let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
-        let looked = side_by_side(
-            &refs,
-            |id| Ok::<_, String>((id.to_owned(), thread::current().name().map(str::to_owned))),
-            |panicked| panicked,
-        )
-        .expect("every lookup succeeds");
-        assert_eq!(
-            looked.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
-            ids
-        );
-        // On the kept threads, not on ones started for the call.
-        assert!(looked.iter().all(|(_, name)| name
-            .as_deref()
-            .is_some_and(|n| n.starts_with(LOOKUP_THREAD_NAME))));
+        // How many of the lookups, each taking `wait`, ran on the kept threads.
+        let on_the_pool = |waited: &AtomicBool, wait: Duration| {
+            let looked = side_by_side_when(
+                waited,
+                &refs,
+                |id| {
+                    thread::sleep(wait);
+                    let on = thread::current().name().map(str::to_owned);
+                    Ok::<_, String>((id.to_owned(), on))
+                },
+                |panicked| panicked,
+            )
+            .expect("every lookup succeeds");
+            assert_eq!(
+                looked.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
+                ids
+            );
+            looked
+                .iter()
+                .filter(|(_, on)| {
+                    on.as_deref()
+                        .is_some_and(|n| n.starts_with(LOOKUP_THREAD_NAME))
+                })
+                .count()
+        };
+        // After lookups that waited, none runs on the caller.
+        let waited = AtomicBool::new(true);
+        assert_eq!(on_the_pool(&waited, CALLER_LOOKUP_TIME), ids.len());
+        assert!(waited.load(Ordering::Relaxed));
+        // After warm ones, the caller finds out with one lookup that these wait.
+        let waited = AtomicBool::new(false);
+        assert_eq!(on_the_pool(&waited, CALLER_LOOKUP_TIME), ids.len() - 1);
+        assert!(waited.load(Ordering::Relaxed));
+        // Warm ones start on the caller.
+        let waited = AtomicBool::new(false);
+        assert!(on_the_pool(&waited, Duration::ZERO) < ids.len());
     }
 
     #[test]
     fn side_by_side_fails_on_a_failed_or_panicking_lookup() {
         let ids = ["a", "b", "c"];
-        let failed = side_by_side(
-            &ids,
-            |id| {
-                if id == "b" {
-                    Err(format!("no {id}"))
-                } else {
+        // On the kept threads, then on the caller.
+        for after_waits in [true, false] {
+            let waited = || AtomicBool::new(after_waits);
+            let failed = side_by_side_when(
+                &waited(),
+                &ids,
+                |id| {
+                    if id == "b" {
+                        Err(format!("no {id}"))
+                    } else {
+                        Ok(())
+                    }
+                },
+                |panicked| panicked,
+            );
+            assert_eq!(failed, Err("no b".to_string()));
+            let panicked = side_by_side_when(
+                &waited(),
+                &ids,
+                |id| -> Result<(), String> {
+                    assert_ne!(id, "c", "the lookup of c panics");
                     Ok(())
-                }
-            },
-            |panicked| panicked,
-        );
-        assert_eq!(failed, Err("no b".to_string()));
-        let panicked = side_by_side(
-            &ids,
-            |id| -> Result<(), String> {
-                assert_ne!(id, "c", "the lookup of c panics");
-                Ok(())
-            },
-            |panicked| panicked,
-        );
-        assert_eq!(panicked, Err("a lookup panicked".to_string()));
-        // The pool outlives a panicking lookup.
-        assert_eq!(
-            side_by_side(&ids, |_| Ok::<_, String>(1), |p| p),
-            Ok(vec![1, 1, 1])
-        );
+                },
+                |panicked| panicked,
+            );
+            assert_eq!(panicked, Err("a lookup panicked".to_string()));
+            // The pool outlives a panicking lookup.
+            assert_eq!(
+                side_by_side_when(&waited(), &ids, |_| Ok::<_, String>(1), |p| p),
+                Ok(vec![1, 1, 1])
+            );
+        }
     }
 
     /// A table that cannot be opened is no verdict on the document: the
@@ -13339,6 +13784,7 @@ mod tests {
         );
         assert_eq!(counted(r#""status" IS NOT NULL"#), Some(4));
         assert_eq!(counted("1=1"), Some(5));
+        assert_eq!(counted("1=0"), Some(0));
         // One column without a range index: a keyword's value, a wildcard,
         // an exists.
         assert_eq!(counted(r#""level" = 'warn'"#), None);
@@ -13360,6 +13806,17 @@ mod tests {
             None
         );
         close(h);
+    }
+
+    /// A condition on no column is the constant it comes to; one on a column is left as it is.
+    #[test]
+    fn a_predicate_of_no_column_is_folded() {
+        let table = parse_schema_of(&[("n", DataType::Int64)]);
+        let fold = |predicate: &str| predicate_expr(predicate, &table).expect(predicate);
+        assert_eq!(fold("1=1"), lit(true));
+        assert_eq!(fold("1=0"), lit(false));
+        let kept = r#""n" > 1 + 1"#;
+        assert_eq!(fold(kept).column_refs().len(), 1);
     }
 
     /// A predicate the statistics rule out is `false`, and its statement
@@ -13425,75 +13882,161 @@ mod tests {
         index(h, &[("a", r#"{"status":200}"#)]);
         let bridge = unsafe { &*h };
         let table = bridge.table("logs").unwrap();
-        let first = bridge.parse_schema("logs", &table).unwrap();
-        let again = bridge.parse_schema("logs", &table).unwrap();
-        assert!(Arc::ptr_eq(&first, &again), "kept while the schema is the same");
+        let first = bridge.parse_schema("logs", &table);
+        let again = bridge.parse_schema("logs", &table);
+        assert!(
+            Arc::ptr_eq(&first, &again),
+            "kept while the schema is the same"
+        );
         bridge.forget("logs");
         assert!(
             !bridge.parse_schemas.read().unwrap().contains_key("logs"),
             "the forget drops the kept parse schema"
         );
         let table = bridge.table("logs").unwrap();
-        let rebuilt = bridge.parse_schema("logs", &table).unwrap();
-        assert!(!Arc::ptr_eq(&first, &rebuilt), "built again after the forget");
-        assert_eq!(first.fields().len(), rebuilt.fields().len());
+        let rebuilt = bridge.parse_schema("logs", &table);
+        assert!(
+            !Arc::ptr_eq(&first, &rebuilt),
+            "built again after the forget"
+        );
+        assert_eq!(first.by_name, rebuilt.by_name);
         close(h);
     }
 
-    /// A parse schema of one column `name` of `data_type`, as
-    /// [`Bridge::parse_schema`] builds one.
-    fn one_column_parse_schema(name: &str, data_type: DataType) -> Arc<DFSchema> {
-        Arc::new(DFSchema::try_from(Schema::new(vec![Field::new(name, data_type, true)])).unwrap())
+    fn parse_schema_of(columns: &[(&str, DataType)]) -> ParseSchema {
+        let fields: Vec<_> = columns
+            .iter()
+            .map(|(name, data_type)| Field::new(*name, data_type.clone(), true))
+            .collect();
+        ParseSchema::new(Arc::new(Schema::new(fields)))
     }
 
-    /// A predicate's parse is kept per parse schema: the same schema gives
-    /// the parse again, and another schema its own parse, none where it
-    /// lacks the column and a coercion of its own where the column's type
-    /// differs.
+    /// `predicate` as DataFusion plans it over every column of `schema`.
+    fn over_every_column(predicate: &str, schema: &ParseSchema) -> Option<Expr> {
+        let schema = DFSchema::try_from(schema.schema.as_ref().clone()).unwrap();
+        let expr = SessionContext::new()
+            .parse_sql_expr(predicate, &schema)
+            .ok()?;
+        expr.rewrite(&mut TypeCoercionRewriter::new(&schema))
+            .map(|t| t.data)
+            .ok()
+    }
+
+    /// A predicate planned over the columns it names is the one planned over
+    /// the whole table, whatever the other columns and the types, and one of
+    /// no column is its constant.
     #[test]
-    fn predicate_parses_are_kept_per_parse_schema() {
-        let numbers = one_column_parse_schema("n", DataType::Int64);
-        let strings = one_column_parse_schema("n", DataType::Utf8);
-        let elsewhere = one_column_parse_schema("m", DataType::Int64);
-        let predicate = r#""n" > 5"#;
-        let first = predicate_expr(predicate, &numbers);
-        assert!(first.is_some());
-        assert_eq!(predicate_expr(predicate, &numbers), first);
-        assert_eq!(first, parse_predicate(predicate, &numbers));
-        let as_strings = predicate_expr(predicate, &strings);
-        assert_eq!(as_strings, parse_predicate(predicate, &strings));
-        assert_ne!(as_strings, first);
-        assert_eq!(predicate_expr(predicate, &elsewhere), None);
-        assert_eq!(predicate_expr(predicate, &numbers), first);
+    fn a_predicate_planned_over_its_columns_is_the_whole_tables() {
+        let list = DataType::List(Arc::new(Field::new("item", DataType::LargeUtf8, true)));
+        let time = DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into()));
+        let tables = [
+            parse_schema_of(&[
+                ("n", DataType::Int64),
+                ("a.b", DataType::LargeUtf8),
+                ("tags[]", list),
+                ("at", time),
+            ]),
+            parse_schema_of(&[
+                ("x", DataType::Boolean),
+                ("n", DataType::Float64),
+                ("at", DataType::Int64),
+                ("a.b", DataType::Utf8View),
+            ]),
+            parse_schema_of(&[
+                ("N", DataType::Int64),
+                ("n", DataType::Utf8),
+                ("a", DataType::Int64),
+            ]),
+            parse_schema_of(&[]),
+        ];
+        let predicates = [
+            r#""n" > 5"#,
+            "n > 5 AND N < 9",
+            r#""N" = 1"#,
+            r#"(("tags[]" IS NULL AND "a.b" = 'x') OR array_has("tags[]", 'x'))"#,
+            r#""at" >= '2024-01-01T00:00:00Z' AND "n" IN (1, 2, 3)"#,
+            r#"NOT ("n" BETWEEN 1 AND 2.5) AND "a.b" LIKE 'x%'"#,
+            r#"CASE WHEN "n" = 1 THEN "a.b" ELSE 'z' END = 'z'"#,
+            "a.b = 1",
+            r#""missing" = 1"#,
+            "1=1",
+            "n >",
+        ];
+        for predicate in predicates {
+            for _ in 0..2 {
+                for table in &tables {
+                    assert_eq!(
+                        predicate_expr(predicate, table),
+                        over_every_column(predicate, table).map(folded),
+                        "{predicate}"
+                    );
+                }
+            }
+        }
     }
 
-    /// A kept parse holds its parse schema weakly, so a schema no table uses
-    /// any more is freed, and a new schema at any address parses afresh.
-    #[test]
-    fn kept_predicate_parses_do_not_keep_their_schema_alive() {
-        let schema = one_column_parse_schema("n", DataType::Int64);
-        let predicate = r#""n" > 7"#;
-        assert!(predicate_expr(predicate, &schema).is_some());
-        let weak = Arc::downgrade(&schema);
-        drop(schema);
-        assert!(weak.upgrade().is_none(), "a kept parse holds its schema only weakly");
-        let again = one_column_parse_schema("n", DataType::Int64);
-        assert_eq!(predicate_expr(predicate, &again), parse_predicate(predicate, &again));
-    }
-
-    /// The kept parses never pass [`MAX_PARSED_PREDICATES`], however many
-    /// predicates are parsed.
+    /// The kept parses never pass [`MAX_PARSED_PREDICATES`], nor one's plans
+    /// [`MAX_PREDICATE_TYPES`].
     #[test]
     fn kept_predicate_parses_stay_bounded() {
-        let numbers = one_column_parse_schema("n", DataType::Int64);
+        let numbers = parse_schema_of(&[("n", DataType::Int64)]);
         for i in 0..=MAX_PARSED_PREDICATES {
             assert!(predicate_expr(&format!(r#""n" > {i}"#), &numbers).is_some());
         }
-        let kept = parsed_predicates()
+        let kept = predicates()
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .len();
         assert!(kept <= MAX_PARSED_PREDICATES, "{kept}");
+        let one = Predicate::parse(r#""n" IS NULL"#);
+        for size in 0..=MAX_PREDICATE_TYPES as i32 {
+            let table = parse_schema_of(&[("n", DataType::FixedSizeBinary(size))]);
+            assert!(one.over(&table).is_some());
+        }
+        assert!(one.planned.read().unwrap().len() <= MAX_PREDICATE_TYPES);
+    }
+
+    /// A predicate of as many `OR`s as a statement may hold is counted on a
+    /// thread of a node's stack size, and one of more is refused.
+    #[test]
+    fn a_long_predicate_is_counted_on_a_small_stack() {
+        const NODE_STACK_BYTES: usize = 1 << 20;
+        let h = open_logs();
+        index(
+            h,
+            &[
+                ("a", r#"{"status":200,"level":"info"}"#),
+                ("b", r#"{"status":404,"level":"warn"}"#),
+            ],
+        );
+        let bridge = h as usize;
+        let ask = move |clauses: usize| {
+            thread::Builder::new()
+                .stack_size(NODE_STACK_BYTES)
+                .spawn(move || {
+                    let h = bridge as *mut Bridge;
+                    let text = (0..clauses)
+                        .map(|i| format!(r#"("status" >= {i} AND "level" = 'info')"#))
+                        .collect::<Vec<_>>()
+                        .join(" OR ");
+                    let (name, one) = (c("logs"), c(&text));
+                    let all = c(&json!([text]).to_string());
+                    [
+                        take(unsafe { infino_count_where(h, name.as_ptr(), all.as_ptr()) }),
+                        take(unsafe { infino_count_from_index(h, name.as_ptr(), one.as_ptr()) }),
+                        take(unsafe { infino_may_match(h, name.as_ptr(), one.as_ptr()) }),
+                    ]
+                })
+                .expect("a thread")
+                .join()
+                .expect("an answer")
+        };
+        // Two connectives a clause, less the first's.
+        assert_eq!(ask(MAX_CONNECTIVES / 2), ["[1]", "null", "true"]);
+        let [refused, count, may] = ask(MAX_CONNECTIVES);
+        assert!(refused.contains("AND/OR connectives"), "{refused}");
+        assert_eq!([count, may], ["null", "true"]);
+        close(h);
     }
 
     /// Dropping a table drops its kept parse schema with everything else
@@ -13504,7 +14047,7 @@ mod tests {
         index(h, &[("a", r#"{"status":200}"#)]);
         let bridge = unsafe { &*h };
         let table = bridge.table("logs").unwrap();
-        bridge.parse_schema("logs", &table).unwrap();
+        bridge.parse_schema("logs", &table);
         assert!(bridge.parse_schemas.read().unwrap().contains_key("logs"));
         bridge.forget_table("logs");
         assert!(
@@ -17277,6 +17820,48 @@ mod tests {
         close(h);
     }
 
+    /// A keyword field's list column is indexed as the field is, so a value no
+    /// list holds rules the table out; a text or number field's has no index.
+    #[test]
+    fn a_keyword_s_list_column_is_indexed_as_the_field_is() {
+        let h = open_logs();
+        ensure(
+            h,
+            r#"{"properties":{"kw":{"type":"keyword"},"n":{"type":"long"}}}"#,
+        );
+        let out = index(
+            h,
+            &[
+                (
+                    "m1",
+                    r#"{"kw":["New York","us"],"n":[1,2],"message":["disk full","again"]}"#,
+                ),
+                ("m2", r#"{"kw":"UK"}"#),
+            ],
+        );
+        assert_eq!(out["ok"], 2, "{out}");
+        assert!(index_of(h, "kw").is_some());
+        assert_eq!(index_of(h, "kw[]"), index_of(h, "kw"));
+        assert_eq!(index_of(h, "n[]"), None);
+        assert_eq!(index_of(h, "message[]"), None);
+        let holds = |value: &str| {
+            format!(r#"(("kw[]" IS NULL AND "kw" = '{value}') OR array_has("kw[]", '{value}'))"#)
+        };
+        let may_match = |value: &str| {
+            let predicate = c(&holds(value));
+            take(unsafe { infino_may_match(h, c("logs").as_ptr(), predicate.as_ptr()) })
+        };
+        for (value, id) in [("New York", "m1"), ("us", "m1"), ("UK", "m2")] {
+            assert_eq!(may_match(value), "true", "{value}");
+            let rows = sql(h, &format!("SELECT osid FROM logs WHERE {}", holds(value)));
+            assert_eq!(rows, json!([{ "osid": id }]), "{value}");
+        }
+        for value in ["New", "york", "absent"] {
+            assert_eq!(may_match(value), "false", "{value}");
+        }
+        close(h);
+    }
+
     /// An empty string is no value in a number column and false in a
     /// boolean one, as OpenSearch reads it; a blank one is still refused.
     #[test]
@@ -17507,6 +18092,14 @@ mod tests {
             conform(json!(i64::MAX), &DataType::Int64).expect("held"),
             json!(i64::MAX)
         );
+    }
+
+    #[test]
+    fn a_negative_zero_is_written_as_no_whole_number() {
+        let mut out = String::new();
+        push_cell(&mut out, &Float64Array::from(vec![-0.0]), 0);
+        push_list(&mut out, &Float32Array::from(vec![-0.0, 0.0, -1.0]));
+        assert_eq!(out, "-0.0[-0.0,0,-1]");
     }
 
     /// A `float`, `half_float` or `scaled_float` field holds each value as
@@ -20687,16 +21280,81 @@ mod tests {
         unsafe { infino_close(h) };
     }
 
+    /// A statement's columns come as bytes, `null` past the bound, an error as its JSON.
     #[test]
-    fn sql_within_a_bound_gives_the_rows_or_null() {
+    fn sql_columns_gives_bytes_or_a_string() {
         let h = open_logs();
-        index(h, &[("a", r#"{"level":"a"}"#)]);
-        let q = c("SELECT level FROM logs");
-        let within = |max: usize| take(unsafe { infino_sql_within(h, q.as_ptr(), max as c_int) });
-        let whole = take(unsafe { infino_sql(h, q.as_ptr()) });
-        assert_eq!(within(whole.len()), whole);
-        assert_eq!(within(1), "null");
+        index(h, &[("a", r#"{"level":"warn"}"#)]);
+        let read = |sql: &str, max: c_int| {
+            let mut len = 0;
+            let p = unsafe { infino_sql_columns(h, c(sql).as_ptr(), max, &mut len) };
+            assert!(!p.is_null());
+            if len < 0 {
+                return Err(take(p));
+            }
+            let bytes = unsafe { slice::from_raw_parts(p.cast::<u8>(), len as usize) }.to_vec();
+            unsafe { infino_free_bytes(p, len) };
+            Ok(bytes)
+        };
+        let q = "SELECT level FROM logs";
+        let Ok(batches) = bridge_ref(h).unwrap().query_viewed(q) else {
+            panic!("the statement runs");
+        };
+        assert_eq!(read(q, 4), Ok(columns_within(&batches, 4).unwrap()));
+        assert_eq!(read(q, 3), Err("null".to_string()));
+        assert!(read("SELECT nothing FROM logs", 4).is_err_and(|e| e.starts_with("{\"error\"")));
         close(h);
+    }
+
+    /// Every kind of column is written as documented, over more than one batch.
+    #[test]
+    fn columns_are_written_by_kind() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("n", DataType::Timestamp(TimeUnit::Microsecond, None), true),
+            Field::new("s", DataType::LargeUtf8, true),
+            Field::new("b", DataType::Boolean, true),
+        ]));
+        let batch = |n: Vec<Option<i64>>, s: Vec<Option<&str>>, b: Vec<Option<bool>>| {
+            let columns: Vec<Arc<dyn Array>> = vec![
+                Arc::new(TimestampMicrosecondArray::from(n)),
+                Arc::new(LargeStringArray::from(s)),
+                Arc::new(BooleanArray::from(b)),
+            ];
+            RecordBatch::try_new(Arc::clone(&schema), columns).unwrap()
+        };
+        let batches = [
+            batch(
+                vec![Some(7_000), None],
+                vec![Some("é"), None],
+                vec![Some(true), None],
+            ),
+            batch(vec![Some(-1_000)], vec![Some("é")], vec![Some(false)]),
+        ];
+        let mut expected: Vec<u8> = Vec::new();
+        let u32s = |out: &mut Vec<u8>, all: &[u32]| {
+            all.iter()
+                .for_each(|n| out.extend_from_slice(&n.to_le_bytes()));
+        };
+        u32s(&mut expected, &[3, 3, 1]);
+        expected.extend_from_slice(b"n\0");
+        [7_i64, 0, -1]
+            .iter()
+            .for_each(|n| expected.extend_from_slice(&n.to_le_bytes()));
+        expected.extend_from_slice(&[1, 0, 1]);
+        u32s(&mut expected, &[1]);
+        expected.extend_from_slice(b"s\x01");
+        u32s(&mut expected, &[1, 2]);
+        expected.extend_from_slice("é".as_bytes());
+        u32s(&mut expected, &[0, NO_TEXT, 0, 1]);
+        expected.extend_from_slice(b"b\x02");
+        let json = b"[true,null,false]";
+        u32s(&mut expected, &[json.len() as u32]);
+        expected.extend_from_slice(json);
+        let bytes = 3 * 8 + 2 * "é".len() + json.len();
+        assert_eq!(columns_within(&batches, bytes), Some(expected));
+        assert_eq!(columns_within(&batches, 3 * 8 + 3), None);
+        assert_eq!(columns_within(&batches, 3 * 8 + 4 + 5), None);
+        assert_eq!(columns_within(&[], 0), Some(vec![0; 8]));
     }
 
     /// A result's JSON is built up to the bound and no further, and within

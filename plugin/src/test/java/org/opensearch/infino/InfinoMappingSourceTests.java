@@ -14,6 +14,7 @@ import org.opensearch.search.fetch.subphase.FetchSourceContext;
 import org.opensearch.search.fetch.subphase.FieldAndFormat;
 import org.opensearch.test.OpenSearchTestCase;
 
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -293,6 +294,36 @@ public class InfinoMappingSourceTests extends OpenSearchTestCase {
         assertNull(none.field("cert.issuer"));
     }
 
+    /** An array of objects is no field itself, by name or by pattern; a pattern gives the fields mapped under it. */
+    public void testAnArrayOfObjectsGivesOnlyTheFieldsUnderIt() {
+        String doc = "{\"cert\":[{\"alt\":\"a\"},{\"alt\":\"b\"}],\"node\":\"n\"}";
+        Map<String, InfinoNative.Column> cols = new HashMap<>();
+        for (String field : List.of("cert.alt", "cert.hash", "node")) {
+            cols.put(field, InfinoNative.Column.list(field, "str"));
+        }
+        for (boolean docValues : new boolean[] { true, false }) {
+            Map<String, Set<String>> asked = Map.of("cert", Set.of(), "cer*", Set.of("cert.alt"), "cert.*", Set.of("cert.alt"), "*", Set.of("cert.alt", "node"));
+            asked.forEach((name, expected) -> {
+                List<FieldAndFormat> fields = List.of(new FieldAndFormat(name, null));
+                SearchHit hit = new SearchHit(0, "d1", Map.of(), Map.of());
+                InfinoSearch.fillRequested(
+                    hit,
+                    doc,
+                    InfinoMappingSource.WHOLE,
+                    InfinoRangeFetch.Requested.NONE,
+                    docValues ? fields : List.of(),
+                    docValues ? List.of() : fields,
+                    cols,
+                    List.of()
+                );
+                assertEquals(name, expected, hit.getFields().keySet());
+                if (!expected.isEmpty()) {
+                    assertEquals(List.of("a", "b"), hit.field("cert.alt").getValues());
+                }
+            });
+        }
+    }
+
     /**
      * Stock keeps each object of a {@code nested} array in a document of its
      * own, so a top-level hit has no doc value under one: {@code docvalue_fields}
@@ -317,7 +348,8 @@ public class InfinoMappingSourceTests extends OpenSearchTestCase {
             InfinoSearch.CopyTargets.NONE,
             Map.of(),
             InfinoAccess.NONE,
-            nested
+            nested,
+            path -> false
         );
         assertNull(docValues.field("cert.notAfter"));
 
@@ -334,7 +366,8 @@ public class InfinoMappingSourceTests extends OpenSearchTestCase {
             InfinoSearch.CopyTargets.NONE,
             Map.of(),
             InfinoAccess.NONE,
-            nested
+            nested,
+            path -> false
         );
         assertEquals(List.of(1418212800000L, 1648944000000L), fields.field("cert.notAfter").getValues());
 
@@ -353,9 +386,41 @@ public class InfinoMappingSourceTests extends OpenSearchTestCase {
             InfinoSearch.CopyTargets.NONE,
             Map.of(),
             InfinoAccess.NONE,
-            nested
+            nested,
+            path -> false
         );
         assertNull(single.field("cert.notAfter"));
+    }
+
+    /** A pattern over an array of plain objects leaves out the nested fields inside it too. */
+    public void testAPatternLeavesNestedFieldsOutOfDocValues() {
+        String doc = "{\"a\":[{\"x\":\"1\",\"b\":[{\"c\":\"q\"}]},{\"x\":\"2\"}]}";
+        Map<String, InfinoNative.Column> cols = Map.of("a.x", new InfinoNative.Column("a.x", "str", false, false), "a.b.c", new InfinoNative.Column("a.b.c", "str", false, false));
+        assertEquals(Set.of("a.x"), filled(doc, "a.*", true, cols));
+        assertEquals(Set.of(), filled(doc, "a.b.*", true, cols));
+        assertEquals(Set.of("a.x", "a.b.c"), filled(doc, "a.*", false, cols));
+    }
+
+    /** The names of the fields a hit holds when {@code pattern} asks for them, {@code a.b} being nested. */
+    private static Set<String> filled(String doc, String pattern, boolean docValues, Map<String, InfinoNative.Column> cols) {
+        List<FieldAndFormat> asked = List.of(new FieldAndFormat(pattern, null));
+        SearchHit hit = new SearchHit(0, "d1", Map.of(), Map.of());
+        InfinoSearch.fillRequested(
+            hit,
+            doc,
+            InfinoMappingSource.WHOLE,
+            InfinoRangeFetch.Requested.NONE,
+            docValues ? asked : List.of(),
+            docValues ? List.of() : asked,
+            cols,
+            List.of(),
+            InfinoSearch.CopyTargets.NONE,
+            Map.of(),
+            InfinoAccess.NONE,
+            Set.of("a.b"),
+            path -> false
+        );
+        return hit.getDocumentFields().keySet();
     }
 
     /**

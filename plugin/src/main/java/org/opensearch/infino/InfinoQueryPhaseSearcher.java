@@ -26,6 +26,7 @@ import org.opensearch.common.lucene.search.Queries;
 import org.opensearch.common.lucene.search.TopDocsAndMaxScore;
 import org.opensearch.common.time.DateFormatter;
 import org.opensearch.common.unit.TimeValue;
+import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.core.index.Index;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.core.rest.RestStatus;
@@ -229,7 +230,9 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
         if (!isEngineShard(context)) {
             return fallback.searchWith(context, searcher, query, collectors, hasFilterCollector, hasTimeout);
         }
-        serve(context, searcher);
+        try (ThreadContext.StoredContext reading = InfinoServices.readingFor(context.getTask())) {
+            serve(context, searcher);
+        }
         // Nothing to rescore: the table's order is the answer.
         return false;
     }
@@ -285,7 +288,7 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
             return;
         }
         boolean keep;
-        try {
+        try (ThreadContext.StoredContext reading = InfinoServices.readingFor(context.getTask())) {
             keep = fillsRequestCache(context) && readsClock(context, carried) == false;
         } catch (RuntimeException e) {
             keep = false;

@@ -1337,7 +1337,7 @@ public class InfinoAggregationProcessor {
         for (Map<String, Column> cols : each) {
             for (Column c : cols.values()) {
                 Column seen = all.get(c.name());
-                if (seen != null && !sameKind(seen, c) && numbersOnly(c.name(), each)) {
+                if (seen != null && !sameKind(seen, c) && numbersOnly(InfinoQueryTranslator.keyOf(c.name()), each)) {
                     doubles.add(c.name());
                 }
             }
@@ -1353,7 +1353,7 @@ public class InfinoAggregationProcessor {
             select.add(i + " AS " + quoteIdent(SHARD_COLUMN));
             select.add(literal(indices.get(i)) + " AS " + quoteIdent(INDEX_COLUMN));
             for (String name : all.keySet()) {
-                select.add(readAs(each.get(i).get(name), types.get(name), searched.get(i), all.get(name)) + " AS " + quoteIdent(name));
+                select.add(readAs(each.get(i).get(InfinoQueryTranslator.keyOf(name)), types.get(name), searched.get(i), all.get(name)) + " AS " + quoteIdent(name));
             }
             Translation q = plans.get(i).query();
             branches.add("SELECT " + String.join(", ", select) + " FROM " + q.from() + " WHERE " + q.where());
@@ -1362,9 +1362,7 @@ public class InfinoAggregationProcessor {
     }
 
     /**
-     * The one type every branch of a union reads each column as. The engine
-     * types a correlated subquery's reference to a union by its first branch,
-     * so a comparison there fails when the branches differ. It is the tables'
+     * The one type every branch of a union reads each column as: the tables'
      * own type where they agree, so only a missing column's null takes it.
      * A column of different kinds of value is left out.
      * {@code searched}: whether each branch reads its rows through a search.
@@ -1385,7 +1383,7 @@ public class InfinoAggregationProcessor {
             boolean oneKind = true;
             Set<String> types = new HashSet<>();
             for (int i = 0; i < each.size(); i++) {
-                Column held = each.get(i).get(name);
+                Column held = each.get(i).get(InfinoQueryTranslator.keyOf(name));
                 if (held != null) {
                     oneKind &= held.type().equals(e.getValue().type());
                     // Null, a column whose type is not known, counts as one more type.
@@ -3319,6 +3317,8 @@ public class InfinoAggregationProcessor {
         final InfinoAccess access;
         /** The {@code copy_to} targets its hits read: the doc values a hit shows of a target hold the copies. */
         final InfinoSearch.CopyTargets copies;
+        /** The table its hits are read from; null over several. */
+        final String table;
 
         private TopHits(
             TopHitsAggregationBuilder b,
@@ -3328,7 +3328,8 @@ public class InfinoAggregationProcessor {
             List<FieldAndFormat> fetchFields,
             Map<String, Column> cols,
             InfinoAccess access,
-            InfinoSearch.CopyTargets copies
+            InfinoSearch.CopyTargets copies,
+            String table
         ) {
             super(b);
             this.from = Math.max(0, b.from());
@@ -3340,6 +3341,7 @@ public class InfinoAggregationProcessor {
             this.cols = cols;
             this.access = access;
             this.copies = copies;
+            this.table = table;
         }
 
         static TopHits of(TopHitsAggregationBuilder b, Map<String, Column> cols, String table, InfinoAccess access, long now) {
@@ -3370,7 +3372,8 @@ public class InfinoAggregationProcessor {
                 fetchFields,
                 cols,
                 access,
-                InfinoSearch.CopyTargets.of(table, docValueFields, fetchFields, cols)
+                InfinoSearch.CopyTargets.of(table, docValueFields, fetchFields, cols),
+                table
             );
         }
 
@@ -3423,7 +3426,8 @@ public class InfinoAggregationProcessor {
                 copies,
                 rows,
                 bucketCount,
-                index
+                index,
+                table
             );
         }
 
@@ -4126,7 +4130,7 @@ public class InfinoAggregationProcessor {
                 if (zoned) {
                     keyExpr = steadyBin(plain, tz, zone, ms, offset, from, to, zonedBin(source, zone, ms, offset));
                 } else {
-                    keyExpr = utcBin(source, ms, offset);
+                    keyExpr = utcBin(flooredMillis(source), ms, offset);
                 }
                 wrapper.fixedInterval(fixed);
             } else if (calendar != null) {
@@ -4136,9 +4140,8 @@ public class InfinoAggregationProcessor {
                 }
                 long unitMillis = fixedUnitMillis(unit);
                 if (offset == 0 && !zoned && unitMillis > 0) {
-                    // In UTC a minute, hour or day is a fixed length from the epoch, so
-                    // date_bin gives the same start as date_trunc, at about half its cost.
-                    keyExpr = utcBin(source, unitMillis, 0);
+                    // In UTC a minute, hour or day is a fixed length from the epoch.
+                    keyExpr = utcBin(flooredMillis(source), unitMillis, 0);
                 } else if (offset == 0) {
                     keyExpr = "date_trunc('" + unit + "', " + source + ")";
                     if (zoned && HOUR.equals(unit) && partHourGaps(tz)) {
@@ -4365,7 +4368,7 @@ public class InfinoAggregationProcessor {
                 }
             }
             for (Steady s : stretches) {
-                String floor = "arrow_cast(" + utcBin(plain, ms, offset - s.offsetMillis()) + ", " + zone + ")";
+                String floor = "arrow_cast(" + utcBin(flooredMillis(plain), ms, offset - s.offsetMillis()) + ", " + zone + ")";
                 Long lo = s.first(ms, offset);
                 Long hi = s.last(offset);
                 if (lo == null && hi == null) {
@@ -4439,24 +4442,17 @@ public class InfinoAggregationProcessor {
         }
 
         /**
-         * The UTC bucket of {@code source} at a fixed interval of {@code ms},
-         * counted from the epoch shifted by {@code offset}. date_bin works in
-         * nanoseconds, which an i64 holds only from 1677-09-21 to 2262-04-11,
-         * so a date outside that range (less an interval and the offset at each
-         * end, which the bucket's start may reach) is floored in epoch
-         * milliseconds instead, which hold any date the field can.
-         *
-         * <p>Both branches read {@code source} as UTC milliseconds first. A
-         * table this plugin makes keeps dates that way already, and the cast
-         * is free; one written elsewhere may keep them in micro- or
-         * nanoseconds, whose Int64 is not an epoch in milliseconds. The
-         * rounding to milliseconds is date_trunc's, which floors, so a date
-         * before 1970 with a fraction of a millisecond stays in its bucket; a
-         * cast alone would round it toward zero.
+         * The UTC bucket of {@code millis}, a date in milliseconds
+         * ({@link #flooredMillis}), at a fixed interval of {@code ms} counted from
+         * the epoch shifted by {@code offset}: a floor of its Int64, which
+         * holds any date the field can. date_bin costs more a row, and its
+         * nanoseconds hold only the dates from 1677-09-21 to 2262-04-11.
          */
-        static String utcBin(String source, long ms, long offset) {
-            String millis = "arrow_cast(date_trunc('millisecond', " + source + "), " + UTC_MILLIS + ")";
-            return guardedBin(millis, UTC_MILLIS, ms, offset);
+        static String utcBin(String millis, long ms, long offset) {
+            String epoch = "arrow_cast(" + millis + ", 'Int64')";
+            String shifted = offset == 0 ? epoch : "(" + epoch + " - (" + offset + "))";
+            String start = shifted + " - ((" + shifted + " % " + ms + ") + " + ms + ") % " + ms;
+            return "arrow_cast(" + start + (offset == 0 ? "" : " + (" + offset + ")") + ", " + UTC_MILLIS + ")";
         }
 
         /**
@@ -4498,30 +4494,6 @@ public class InfinoAggregationProcessor {
             return "arrow_cast(to_local_time(arrow_cast(" + epoch + ", " + zone + ")), 'Int64')";
         }
 
-        /**
-         * The bucket of {@code millis}, a date in milliseconds of Arrow type
-         * {@code type}, at a fixed interval of {@code ms} counted from the
-         * epoch shifted by {@code offset}, in that same type: date_bin where
-         * an i64 of nanoseconds holds the date (less an interval and the
-         * offset at each end, which the bucket's start may reach), else a
-         * floor of its Int64 milliseconds.
-         */
-        private static String guardedBin(String millis, String type, long ms, long offset) {
-            String origin = offset == 0 ? "" : ", TIMESTAMP '1970-01-01T00:00:00Z' + INTERVAL '" + offset + " milliseconds'";
-            String binned = "date_bin(INTERVAL '" + ms + " milliseconds', " + millis + origin + ")";
-            long margin = ms + (offset < 0 ? -offset : offset);
-            long lo = NANOS_MIN_MILLIS + margin;
-            long hi = NANOS_MAX_MILLIS - margin;
-            String epoch = "arrow_cast(" + millis + ", 'Int64')";
-            String shifted = "(" + epoch + " - (" + offset + "))";
-            String floored = "arrow_cast(" + shifted + " - ((" + shifted + " % " + ms + ") + " + ms + ") % " + ms + " + (" + offset + "), "
-                + type + ")";
-            if (lo > hi) {
-                return floored;
-            }
-            return "CASE WHEN " + epoch + " BETWEEN " + lo + " AND " + hi + " THEN " + binned + " ELSE " + floored + " END";
-        }
-
         /** How a date of {@code c} reads and prints: the request's format, else the one its field's mapping declares, else the default. */
         static String dateFormatName(String format, Source c) {
             return format != null ? format : c.dateFormat() != null ? c.dateFormat() : DEFAULT_DATE_FORMAT;
@@ -4559,14 +4531,18 @@ public class InfinoAggregationProcessor {
             return c.isTimestamp() ? epochMillis(value) : value;
         }
 
-        /**
-         * {@code date} as an Int64 of UTC epoch milliseconds. It is floored to
-         * the millisecond first: a table written elsewhere may keep micro- or
-         * nanoseconds, and a cast alone would round a date before 1970 with a
-         * fraction of a millisecond toward zero.
-         */
+        /** {@code date} as an Int64 of UTC epoch milliseconds, floored ({@link #flooredMillis}). */
         private static String epochMillis(String date) {
-            return "arrow_cast(arrow_cast(date_trunc('millisecond', " + date + "), " + UTC_MILLIS + "), 'Int64')";
+            return "arrow_cast(" + flooredMillis(date) + ", 'Int64')";
+        }
+
+        /**
+         * {@code date} in UTC milliseconds. A table written elsewhere may keep
+         * micro- or nanoseconds, and a cast alone would round a date before
+         * 1970 with a fraction of a millisecond toward zero.
+         */
+        private static String flooredMillis(String date) {
+            return "arrow_cast(date_trunc('millisecond', " + date + "), " + UTC_MILLIS + ")";
         }
 
         static KeyKind kindOf(Source c) {
@@ -6411,7 +6387,7 @@ public class InfinoAggregationProcessor {
         }
         long lo;
         long until;
-        boolean unfiltered = "1=1".equals(where);
+        boolean unfiltered = InfinoQueryTranslator.ALL.equals(where);
         if (unfiltered) {
             List<Map<String, Object>> ends = sqlRows("SELECT MIN(" + column + ") AS lo, MAX(" + column + ") AS hi FROM " + from);
             if (ends.isEmpty() || ends.get(0).get("lo") == null || ends.get(0).get("hi") == null) {
@@ -6651,7 +6627,7 @@ public class InfinoAggregationProcessor {
      */
     static Long countWithNoStatement(Plan plan) {
         String where = plan.query().where();
-        if (!readsTable(plan) || InfinoNative.hosted() || InfinoQueryTranslator.readsTextIndex(where)) {
+        if (!asksTable(plan)) {
             return null;
         }
         // Asked first: over many tables, a narrow query is ruled out of most.
@@ -6659,6 +6635,11 @@ public class InfinoAggregationProcessor {
             return 0L;
         }
         return InfinoNative.countFromIndex(plan.table(), where);
+    }
+
+    /** Whether the engine may answer for {@code plan}'s query from what it keeps of the table: a condition on columns alone. */
+    static boolean asksTable(Plan plan) {
+        return readsTable(plan) && !InfinoNative.hosted() && !InfinoQueryTranslator.readsTextIndex(plan.query().where());
     }
 
     /**
@@ -7082,11 +7063,12 @@ public class InfinoAggregationProcessor {
         }
         long left = MAX_WALKED_BYTES;
         try {
-            List<Map<String, Object>> rows = pageRows(columns, where);
-            if (rows == null || rows.isEmpty()) {
-                return rows == null ? null : NO_ROWS;
+            InfinoRow.Page page = pageRows(columns, where);
+            if (page == null || page.rows().isEmpty()) {
+                return page == null ? null : NO_ROWS;
             }
-            long bytes = InfinoRowMemory.bytesOf(rows);
+            List<Map<String, Object>> rows = page.rows();
+            long bytes = page.bytes();
             if (!memory.charge(bytes - left)) {
                 return null;
             }
@@ -7103,17 +7085,17 @@ public class InfinoAggregationProcessor {
     }
 
     /** {@link #page}'s rows as the engine reads them. */
-    private List<Map<String, Object>> pageRows(Set<String> columns, String where) {
-        List<Map<String, Object>> rows = InfinoNative.sqlRowsWithin(
+    private InfinoRow.Page pageRows(Set<String> columns, String where) {
+        InfinoRow.Page page = InfinoNative.sqlRowsWithin(
             "SELECT " + columns.stream().map(InfinoQueryTranslator::quoteIdent).collect(Collectors.joining(", ")) + " FROM " + InfinoQueryTranslator.quoteIdent(table) + " WHERE " + where + " LIMIT " + (MAX_WALKED_ROWS + 1),
             MAX_WALKED_BYTES
         );
-        if (rows == null) {
+        if (page == null) {
             WIDE_COLUMNS.put(pageKey(table, columns), Boolean.TRUE);
             return null;
         }
         // Rows added since the count can take the table past the bound, and this page then misses some.
-        return rows.size() > MAX_WALKED_ROWS ? null : rows;
+        return page.rows().size() > MAX_WALKED_ROWS ? null : page;
     }
 
     /**
@@ -7915,11 +7897,11 @@ public class InfinoAggregationProcessor {
     /**
      * {@code value} as the JSON row of a statement types it: the engine
      * writes an integral double with no fraction, which is read back as an
-     * Integer, or a Long past one; any other as a Double. Null for an integral
-     * value past a long.
+     * Integer, or a Long past one; any other, -0.0 included, as a Double. Null
+     * for an integral value past a long.
      */
     static Object jsonNumber(double value) {
-        if (value != Math.rint(value) || Double.isInfinite(value)) {
+        if (value != Math.rint(value) || Double.isInfinite(value) || Double.valueOf(value).equals(-0.0)) {
             return value;
         }
         if (value >= Integer.MIN_VALUE && value <= Integer.MAX_VALUE) {

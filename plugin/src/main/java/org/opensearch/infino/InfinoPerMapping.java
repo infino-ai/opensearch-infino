@@ -4,6 +4,7 @@
 
 package org.opensearch.infino;
 
+import org.apache.lucene.util.WeakIdentityMap;
 import org.opensearch.cluster.metadata.MappingMetadata;
 
 import java.util.Iterator;
@@ -21,12 +22,16 @@ import java.util.function.ToLongFunction;
  * same value, so either one may be kept.
  *
  * <p>Unbounded, the values are kept weakly by mapping, so a mapping the
- * cluster state no longer holds is let go. Bounded, the values kept weigh at
+ * cluster state no longer holds is let go, and reading a kept one takes no
+ * lock. Bounded, the values kept weigh at
  * most a budget, the least recently read let go first: for a value large
  * enough that one per mapping of every index on a node would cost too much
  * heap. The value read last is kept even when it alone weighs more.
  */
 final class InfinoPerMapping<V> {
+    /** The value of each mapping asked for when unbounded, read with no lock; null when bounded. */
+    private final WeakIdentityMap<MappingMetadata, V> weak;
+    /** The kept values, one for all equal mappings, under {@code this}. */
     private final Map<MappingMetadata, V> kept;
     private final Function<MappingMetadata, V> read;
     /** What a kept value weighs; null when unbounded. */
@@ -37,6 +42,7 @@ final class InfinoPerMapping<V> {
 
     /** Kept values of {@code read}, which must not return null, for every mapping still in use. */
     InfinoPerMapping(Function<MappingMetadata, V> read) {
+        this.weak = WeakIdentityMap.newConcurrentHashMap(false);
         this.kept = new WeakHashMap<>();
         this.read = read;
         this.weight = null;
@@ -53,6 +59,7 @@ final class InfinoPerMapping<V> {
      * most {@code budget} together, each as {@code weight} weighs it.
      */
     InfinoPerMapping(Function<MappingMetadata, V> read, ToLongFunction<V> weight, long budget) {
+        this.weak = null;
         this.kept = new LinkedHashMap<>(16, 0.75f, true);
         this.read = read;
         this.weight = weight;
@@ -61,6 +68,19 @@ final class InfinoPerMapping<V> {
 
     /** The value read from {@code mapping}, read now if it is not kept. */
     V get(MappingMetadata mapping) {
+        if (weak == null) {
+            return shared(mapping);
+        }
+        V value = weak.get(mapping);
+        if (value == null) {
+            value = shared(mapping);
+            weak.put(mapping, value);
+        }
+        return value;
+    }
+
+    /** The value kept for the mappings equal to {@code mapping}, read now if there is none. */
+    private V shared(MappingMetadata mapping) {
         synchronized (this) {
             V value = kept.get(mapping);
             if (value != null) {

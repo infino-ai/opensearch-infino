@@ -19,7 +19,7 @@ public class InfinoReadOnceTests extends OpenSearchTestCase {
         + " UNION ALL SELECT 1 AS \"_infino_shard\", \"a\" AS \"a\" FROM \"t1\" WHERE (\"a\" = 'x)''y' OR \"a\" = 'z'))";
 
     public void testOneNamingIsLeftAsWritten() {
-        String sql = "SELECT COUNT(*) AS n FROM " + UNION + " AS \"_infino_shards\" WHERE 1=1";
+        String sql = "SELECT COUNT(*) AS n FROM " + UNION + " AS \"_infino_shards\" WHERE TRUE";
         assertEquals(sql, InfinoAggregationProcessor.readOnce(sql));
     }
 

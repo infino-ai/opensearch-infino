@@ -205,8 +205,14 @@ public interface InfinoLib extends Library {
 
     Pointer infino_sql(Pointer h, String sql);
 
-    /** {@link #infino_sql}, or the text {@code null} when the rows' JSON passes {@code maxBytes}. */
-    Pointer infino_sql_within(Pointer h, String sql, int maxBytes);
+    /**
+     * The rows of {@code sql} column by column ({@link InfinoRow#of}): {@code len}
+     * bytes, for {@link #infino_free_bytes}, or with a {@code len} of -1 a string:
+     * an error, or {@code null} when their values pass {@code maxBytes}.
+     */
+    Pointer infino_sql_columns(Pointer h, String sql, int maxBytes, long[] len);
+
+    void infino_free_bytes(Pointer bytes, long len);
 
     /** {@link #infino_sql} reading each table's latest commit: for a read whose answer decides what a write does. */
     Pointer infino_sql_latest(Pointer h, String sql);

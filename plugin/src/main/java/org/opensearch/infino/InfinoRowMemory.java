@@ -9,7 +9,6 @@ import org.opensearch.core.common.breaker.CircuitBreakingException;
 import org.opensearch.core.indices.breaker.CircuitBreakerService;
 import org.opensearch.core.indices.breaker.CircuitBreakerStats;
 
-import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -22,10 +21,10 @@ final class InfinoRowMemory implements Releasable {
     /** About the most heap the rows one search keeps for its aggregations over several tables may take. */
     static final long MAX_KEPT_BYTES = 8L * InfinoAggregationProcessor.MAX_WALKED_BYTES;
 
-    /** About the heap bytes of a row's map, of each value in it, and of a string value beside its characters. */
-    static final int ROW_BYTES = 128;
-    static final int VALUE_BYTES = 64;
-    static final int STRING_BYTES = 24;
+    /** About the heap bytes of a row, of a value and the reference to it, and of a string beside its characters. */
+    static final int ROW_BYTES = 32;
+    static final int VALUE_BYTES = 32;
+    static final int STRING_BYTES = 40;
 
     /** The highest character Java stores in one byte; a string with any higher one stores every character in two. */
     private static final char LAST_ONE_BYTE_CHAR = 0xFF;
@@ -100,27 +99,23 @@ final class InfinoRowMemory implements Releasable {
         breaker.addWithoutBreaking(-charged.getAndSet(0));
     }
 
-    /** About the heap {@code rows} take, a list's values counted one by one. */
-    static long bytesOf(Iterable<Map<String, Object>> rows) {
+    /** About the heap {@code rows} rows of {@code columns} columns take ({@link InfinoRow}), besides their strings and lists. */
+    static long bytesOf(long rows, int columns) {
+        return rows * (ROW_BYTES + (long) columns * VALUE_BYTES);
+    }
+
+    /** About the heap a value takes beside its {@link #VALUE_BYTES}: a string's characters, and a list's values. */
+    static long bytesBeside(Object value) {
+        if (value instanceof String text) {
+            return STRING_BYTES + charBytes(text);
+        }
         long bytes = 0;
-        for (Map<String, Object> row : rows) {
-            bytes += ROW_BYTES;
-            for (Object value : row.values()) {
-                if (value instanceof Iterable<?> several) {
-                    bytes += VALUE_BYTES;
-                    for (Object one : several) {
-                        bytes += bytesOfValue(one);
-                    }
-                } else {
-                    bytes += bytesOfValue(value);
-                }
+        if (value instanceof Iterable<?> several) {
+            for (Object one : several) {
+                bytes += VALUE_BYTES + bytesBeside(one);
             }
         }
         return bytes;
-    }
-
-    private static long bytesOfValue(Object value) {
-        return VALUE_BYTES + (value instanceof String text ? STRING_BYTES + charBytes(text) : 0);
     }
 
     private static long charBytes(String text) {

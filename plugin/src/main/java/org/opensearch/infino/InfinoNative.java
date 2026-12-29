@@ -4,9 +4,13 @@
 
 package org.opensearch.infino;
 
+import com.sun.jna.DefaultTypeMapper;
 import com.sun.jna.Library;
 import com.sun.jna.Native;
 import com.sun.jna.Pointer;
+import com.sun.jna.ToNativeContext;
+import com.sun.jna.ToNativeConverter;
+import com.sun.jna.TypeMapper;
 
 import org.apache.logging.log4j.Logger;
 import org.apache.lucene.document.FloatPoint;
@@ -749,6 +753,27 @@ public final class InfinoNative {
         }
     }
 
+    /**
+     * Passes a string as a byte array, which JNA copies for the call alone. For
+     * a string it allocates native memory, frees it on a cleaner thread later,
+     * and lists it until then in a map every call shares.
+     */
+    private static TypeMapper stringsAsBytes() {
+        DefaultTypeMapper mapper = new DefaultTypeMapper();
+        mapper.addToNativeConverter(String.class, new ToNativeConverter() {
+            @Override
+            public Object toNative(Object value, ToNativeContext context) {
+                return Native.toByteArray((String) value, StandardCharsets.UTF_8);
+            }
+
+            @Override
+            public Class<?> nativeType() {
+                return byte[].class;
+            }
+        });
+        return mapper;
+    }
+
     /** The bridge library, loaded once per node (tests wrap it with {@link #useLib}). */
     static InfinoLib lib() {
         InfinoLib loaded = lib;
@@ -758,8 +783,14 @@ public final class InfinoNative {
                 if (loaded == null) {
                     // Strings go to the engine as UTF-8 whatever the node's locale: JNA's
                     // default is the platform encoding, which under LANG=C turns every
-                    // non-ASCII character of a statement into '?'.
-                    Map<String, Object> options = Map.of(Library.OPTION_STRING_ENCODING, StandardCharsets.UTF_8.name());
+                    // non-ASCII character of a statement into '?'. The encoding is for
+                    // arrays of strings, the mapper for a string alone.
+                    Map<String, Object> options = Map.of(
+                        Library.OPTION_STRING_ENCODING,
+                        StandardCharsets.UTF_8.name(),
+                        Library.OPTION_TYPE_MAPPER,
+                        stringsAsBytes()
+                    );
                     Bridge bridge = bridge(LIB_PROPERTY, pluginDir, System.getProperty("os.name"), System.getProperty("os.arch"));
                     log.info("[infino] loading the native bridge {} ({})", bridge.path(), bridge.source());
                     try {
@@ -1133,6 +1164,9 @@ public final class InfinoNative {
         }
         String database = InfinoPlugin.INFINO_DATABASE.get(indexSettings);
         Route noted = new Route(database, uuid, indexSettings.getAsLong(IndexMetadata.SETTING_CREATION_DATE, -1L));
+        if (noted.equals(TABLE_DATABASES.get(table)) && (database.isEmpty() || anyDatabase)) {
+            return;
+        }
         Route[] before = new Route[1];
         Route now = TABLE_DATABASES.compute(table, (t, held) -> {
             before[0] = held;
@@ -1686,7 +1720,14 @@ public final class InfinoNative {
         // An index name may carry characters a table name may not (the security
         // plugin's and Dashboards' own indices start with a dot); each becomes '_'.
         // Index names are lower case already, as the engine's SQL layer folds them.
-        return TABLE_PREFIX + TABLE_NAME_OTHER.matcher(indexName).replaceAll("_");
+        StringBuilder table = new StringBuilder(TABLE_PREFIX);
+        indexName.codePoints().map(c -> inTableName(c) ? c : '_').forEach(table::appendCodePoint);
+        return table.toString();
+    }
+
+    /** Whether the engine takes {@code c} in a table name. */
+    private static boolean inTableName(int c) {
+        return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-';
     }
 
     /**
@@ -1703,8 +1744,6 @@ public final class InfinoNative {
 
     /** What the table of an index whose name maps to a reserved table carries after the prefix: a character no index name starts with. */
     private static final String RESERVED_ESCAPE = "-";
-    /** What the engine does not take in a table name: anything outside letters, digits, '_' and '-'. */
-    private static final Pattern TABLE_NAME_OTHER = Pattern.compile("[^A-Za-z0-9_-]");
     /** Every table behind an index starts with this, so the registry and the tables of other users of a database stay apart. */
     private static final String TABLE_PREFIX = "os_";
 
@@ -1757,13 +1796,17 @@ public final class InfinoNative {
 
     @SuppressWarnings("unchecked")
     static List<Map<String, Object>> rows(String json) {
+        List<Object> list = array(json);
+        List<Map<String, Object>> out = new ArrayList<>(list.size());
+        for (Object o : list) {
+            out.add((Map<String, Object>) o);
+        }
+        return out;
+    }
+
+    static List<Object> array(String json) {
         try (XContentParser parser = parser(json)) {
-            List<Object> list = parser.list();
-            List<Map<String, Object>> out = new ArrayList<>(list.size());
-            for (Object o : list) {
-                out.add((Map<String, Object>) o);
-            }
-            return out;
+            return parser.list();
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -2274,10 +2317,10 @@ public final class InfinoNative {
      * field's path, which OpenSearch has no field type for. True for a
      * table no mapping has declared yet, whose fields are unknown: a search
      * declares its table from the index's mapping before it is read
-     * ({@link InfinoTables#ensure}).
+     * ({@link InfinoTables#ensure}). True, too, for no one table (null).
      */
     static boolean maps(String table, String field) {
-        Mapping mapping = MAPPINGS.get(table);
+        Mapping mapping = table == null ? null : MAPPINGS.get(table);
         return mapping == null || mapping.paths().contains(field);
     }
 
@@ -2500,18 +2543,21 @@ public final class InfinoNative {
     }
 
     /**
-     * A table's columns by key, read-only, with the keys among them that name
-     * a column by an alias ({@link #isAlias}), found once when the table's
-     * columns are read: a table has hundreds of columns and few aliases, and
-     * every field of every hit looks its aliases up.
+     * A table's columns by key, read-only, with what searches ask of all of
+     * them, found once when the table's columns are read: a table has hundreds
+     * of columns, and a search over many tables would walk each one's again.
      */
     static final class ColumnView extends AbstractMap<String, Column> {
         private final Map<String, Column> all;
         private final List<Map.Entry<String, Column>> aliases;
+        private final Set<String> names;
+        private final Set<String> parents;
 
         ColumnView(Map<String, Column> columns) {
             this.all = Collections.unmodifiableMap(columns);
             this.aliases = List.copyOf(aliasesIn(all));
+            this.names = Collections.unmodifiableSet(namesIn(all));
+            this.parents = parentsIn(all);
         }
 
         @Override
@@ -2538,6 +2584,36 @@ public final class InfinoNative {
     /** The entries of {@code cols} whose key names its column by an alias ({@link #isAlias}). */
     static List<Map.Entry<String, Column>> aliases(Map<String, Column> cols) {
         return cols instanceof ColumnView view ? view.aliases : aliasesIn(cols);
+    }
+
+    /** The names of {@code cols}, read-only. */
+    static Set<String> names(Map<String, Column> cols) {
+        return cols instanceof ColumnView view ? view.names : namesIn(cols);
+    }
+
+    private static Set<String> namesIn(Map<String, Column> cols) {
+        Set<String> out = new HashSet<>();
+        for (Column c : cols.values()) {
+            out.add(c.name());
+        }
+        return out;
+    }
+
+    /** Whether a column of {@code cols} holds a field under the object {@code path}. */
+    static boolean holdsUnder(Map<String, Column> cols, String path) {
+        return (cols instanceof ColumnView view ? view.parents : parentsIn(cols)).contains(path);
+    }
+
+    /** Every path above a field some column of {@code cols} holds: {@code a} and {@code a.b} for {@code a.b.c}. */
+    private static Set<String> parentsIn(Map<String, Column> cols) {
+        Set<String> out = new HashSet<>();
+        for (Column c : cols.values()) {
+            String field = InfinoQueryTranslator.fieldOf(c.name());
+            for (int dot = field.indexOf('.'); dot >= 0; dot = field.indexOf('.', dot + 1)) {
+                out.add(field.substring(0, dot));
+            }
+        }
+        return out;
     }
 
     private static List<Map.Entry<String, Column>> aliasesIn(Map<String, Column> cols) {
@@ -3425,17 +3501,51 @@ public final class InfinoNative {
         return out;
     }
 
+    /** Fewest ids one statement reads from a small table; for fewer, a lookup each costs less. */
+    private static final int MIN_IDS_READ_TOGETHER = 10;
+
     /**
-     * The sources of these ids, by id, each looked up through the id
-     * column's index: a page's worth costs what its ids do, whatever the
-     * table holds. On a hosted account, where each lookup is a request the
-     * service counts against the account's rate, the bridge reads the ids in
-     * one statement for each few hundred of them instead, which the engine
-     * also answers from the id column's index rather than by reading the
-     * column. An id the table does not hold is absent; a lookup that fails
-     * throws, so a failed read is never taken for a deleted document.
+     * The sources of these ids, by id. An id the table does not hold is
+     * absent; a read that fails throws, so a failed read is never taken for a
+     * deleted document. One statement reads them from a table of few rows,
+     * which the engine answers without planning; {@link #lookedUpSources}
+     * reads them otherwise. An index numbers the rows it writes from zero, so
+     * a high number tells of many rows, deleted ones included. Low ones do not
+     * prove there are few, as an earlier index may have written the same table.
      */
     public static Map<String, String> sources(String name, Collection<String> osids) {
+        String past = InfinoQueryTranslator.SEQ + " IS NULL OR " + InfinoQueryTranslator.SEQ + " >= " + InfinoAggregationProcessor.MAX_WALKED_ROWS;
+        // SQL text cannot hold a NUL character.
+        if (osids.size() < MIN_IDS_READ_TOGETHER || osids.stream().anyMatch(id -> id.indexOf('\0') >= 0) || mayMatch(name, past)) {
+            return lookedUpSources(name, osids);
+        }
+        String columns = InfinoQueryTranslator.OSID + ", " + InfinoQueryTranslator.SOURCE;
+        InfinoRow.Page read = sqlRowsWithin(
+            // The engine answers without a plan only under a LIMIT, and an id a table holds twice gives two rows.
+            byIds(name, columns, osids, null) + " LIMIT " + InfinoAggregationProcessor.MAX_WALKED_ROWS,
+            Integer.MAX_VALUE
+        );
+        if (read == null || read.rows().size() == InfinoAggregationProcessor.MAX_WALKED_ROWS) {
+            return lookedUpSources(name, osids); // Rows past the limit may be missing.
+        }
+        Map<String, String> out = new HashMap<>();
+        for (Map<String, Object> row : read.rows()) {
+            if (row.get(InfinoQueryTranslator.SOURCE) instanceof String source && !source.isEmpty()) {
+                out.putIfAbsent((String) row.get(InfinoQueryTranslator.OSID), source);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * {@link #sources}, each id looked up through the id column's index: a
+     * page's worth costs what its ids do, whatever the table holds. On a
+     * hosted account, where each lookup is a request the service counts
+     * against the account's rate, the bridge reads the ids in one statement
+     * for each few hundred of them instead, which the engine also answers from
+     * the id column's index rather than by reading the column.
+     */
+    static Map<String, String> lookedUpSources(String name, Collection<String> osids) {
         Map<String, String> out = new HashMap<>();
         if (osids.isEmpty()) {
             return out;
@@ -3512,8 +3622,14 @@ public final class InfinoNative {
 
     // ---- queries ----
 
-    public static String sql(String q) {
+    /** {@link #init} for a read that a search may repeat or that may run long: refused once the search is cancelled. */
+    private static void initSearch() {
+        InfinoServices.refuseCancelled();
         init();
+    }
+
+    public static String sql(String q) {
+        initSearch();
         String out;
         try {
             out = takeOrThrow(lib.infino_sql(connForSql(q), q));
@@ -3610,12 +3726,25 @@ public final class InfinoNative {
         return rows(sql(q));
     }
 
-    /** The rows of {@code q}, or null when their JSON passes {@code maxBytes}, which is then never handed over. */
-    static List<Map<String, Object>> sqlRowsWithin(String q, int maxBytes) {
-        init();
-        String out = takeOrThrow(lib.infino_sql_within(connForSql(q), q, maxBytes));
-        log.debug("[infino] sql: {} -> {} chars", q, out.length());
-        return out.equals("null") ? null : rows(out);
+    /** The rows of {@code q}, or null when their values pass {@code maxBytes}, which are then never handed over. */
+    static InfinoRow.Page sqlRowsWithin(String q, int maxBytes) {
+        initSearch();
+        long[] len = new long[1];
+        Pointer p = lib.infino_sql_columns(connForSql(q), q, maxBytes, len);
+        long bytes = p == null ? -1 : len[0];
+        if (bytes < 0) {
+            takeOrThrow(p);
+            log.debug("[infino] sql: {} -> past {} bytes", q, maxBytes);
+            return null;
+        }
+        byte[] columns;
+        try {
+            columns = p.getByteArray(0, Math.toIntExact(bytes));
+        } finally {
+            lib.infino_free_bytes(p, bytes);
+        }
+        log.debug("[infino] sql: {} -> {} bytes", q, bytes);
+        return InfinoRow.of(columns);
     }
 
     /**
@@ -3643,7 +3772,7 @@ public final class InfinoNative {
      * in one engine call, with no statement to plan.
      */
     public static List<Map<String, Object>> bm25Hits(String n, String c, String q, String mode, int k) {
-        init();
+        initSearch();
         String out = takeOrThrow(lib.infino_bm25(connFor(n), n, c, q, mode, k));
         log.debug("[infino] bm25: {} {} {} k={} -> {} chars", n, c, q, k, out.length());
         return rows(out);
@@ -3659,7 +3788,7 @@ public final class InfinoNative {
      * range index, for the caller to plan the statement.
      */
     public static List<Map<String, Object>> sortedRows(String n, String column, boolean desc, int k, boolean withSource) {
-        init();
+        initSearch();
         String out = takeOrThrow(lib.infino_sorted(connFor(n), n, column, desc ? 1 : 0, k, withSource ? 1 : 0)).trim();
         log.debug("[infino] sorted: {} {} {} k={} -> {} chars", n, column, desc ? "desc" : "asc", k, out.length());
         return out.equals("null") ? null : rows(out);
@@ -3667,7 +3796,7 @@ public final class InfinoNative {
 
     /** Count of rows matching a full-text query ({@code mode} "and" / "or"), without materializing them. */
     public static long count(String n, String c, String q, String mode) {
-        init();
+        initSearch();
         return Long.parseLong(takeOrThrow(lib.infino_count(connFor(n), n, c, q, mode)).trim());
     }
 
@@ -3678,7 +3807,7 @@ public final class InfinoNative {
      * from its range index with no statement, and runs one aggregate otherwise.
      */
     public static long[] countWhere(String n, List<String> predicates) {
-        init();
+        initSearch();
         return longs(takeOrThrow(lib.infino_count_where(connFor(n), n, jsonArray(predicates))));
     }
 
@@ -3693,7 +3822,7 @@ public final class InfinoNative {
      * milliseconds, or the table is attached.
      */
     public static long[] countIntervals(String n, String column, long[] from, long[] until) {
-        init();
+        initSearch();
         StringBuilder intervals = new StringBuilder("[");
         for (int i = 0; i < from.length; i++) {
             intervals.append(i == 0 ? "[" : ",[").append(from[i]).append(',').append(until[i]).append(']');
@@ -3724,7 +3853,7 @@ public final class InfinoNative {
      * read every row it holds.
      */
     public static Long countFromIndex(String n, String predicate) {
-        init();
+        initSearch();
         String out = takeOrThrow(lib.infino_count_from_index(connFor(n), n, predicate)).trim();
         return "null".equals(out) ? null : Long.parseLong(out);
     }
@@ -3738,7 +3867,7 @@ public final class InfinoNative {
      * columns, or with a subquery) or an attached table.
      */
     public static boolean mayMatch(String n, String predicate) {
-        init();
+        initSearch();
         return Boolean.parseBoolean(takeOrThrow(lib.infino_may_match(connFor(n), n, predicate)).trim());
     }
 
@@ -3773,7 +3902,7 @@ public final class InfinoNative {
      * may.
      */
     public static List<Map<String, Object>> valueCounts(String n, String column, int maxRows) {
-        init();
+        initSearch();
         String out = takeOrThrow(lib.infino_value_counts(connFor(n), n, column, maxRows)).trim();
         return out.equals("null") ? null : rows(out);
     }
@@ -3790,7 +3919,7 @@ public final class InfinoNative {
      * analyzer (a table made before it, or a field that is not a keyword).
      */
     public static Map<String, Object> valueCountsTop(String n, String column, int top) {
-        init();
+        initSearch();
         String out = takeOrThrow(lib.infino_value_counts_top(connFor(n), n, column, top)).trim();
         if (out.equals("null")) {
             return null;
@@ -3970,7 +4099,7 @@ public final class InfinoNative {
         }
         Map<String, Map<String, Object>> out = new HashMap<>();
         for (String sql : statements) {
-            for (Map<String, Object> row : latest ? latestRows(sql) : sqlRows(sql)) {
+            for (Map<String, Object> row : latest ? latestRows(sql) : sqlRowsWithin(sql, Integer.MAX_VALUE).rows()) {
                 Object id = row.get(InfinoQueryTranslator.OSID);
                 if (id != null && wanted.contains(id.toString())) {
                     out.put(id.toString(), row);
@@ -3993,7 +4122,7 @@ public final class InfinoNative {
 
     /** Osids of every row matching a full-text query (unranked), for query-scoped aggs. */
     public static List<String> tokenMatchOsids(String n, String c, String q) {
-        init();
+        initSearch();
         List<String> out = new ArrayList<>();
         for (Map<String, Object> row : rows(takeOrThrow(lib.infino_token_match(connFor(n), n, c, q)))) {
             out.add((String) row.get(InfinoQueryTranslator.OSID));
@@ -4002,12 +4131,12 @@ public final class InfinoNative {
     }
 
     public static String knn(String n, String c, String v, int k) {
-        init();
+        initSearch();
         return takeOrThrow(lib.infino_knn(connFor(n), n, c, v, k));
     }
 
     public static String hybrid(String n, String tc, String tq, String vc, String v, int k) {
-        init();
+        initSearch();
         return takeOrThrow(lib.infino_hybrid(connFor(n), n, tc, tq, vc, v, k));
     }
 }

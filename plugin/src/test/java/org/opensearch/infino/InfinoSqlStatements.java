@@ -11,7 +11,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 /** The statements {@link InfinoNative#sql} logs while it is attached. */
-final class InfinoSqlStatements extends AbstractAppender {
+class InfinoSqlStatements extends AbstractAppender {
     final List<String> sql = new ArrayList<>();
 
     InfinoSqlStatements() {

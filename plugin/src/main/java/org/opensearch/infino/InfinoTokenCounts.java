@@ -26,6 +26,7 @@ import org.opensearch.search.fetch.subphase.FieldAndFormat;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -66,13 +67,23 @@ final class InfinoTokenCounts {
     /** A token_count field: whether it keeps doc values, and the source field its count is made of. */
     private record Field(boolean docValues, String fedBy) {}
 
+    /** Each mapping's token_count fields by full path, found once: a search over many indices asks for them on every request. */
+    private static final InfinoPerMapping<Map<String, Field>> FIELDS = new InfinoPerMapping<>(mapping -> {
+        Map<String, Field> fields = new LinkedHashMap<>();
+        collect("", null, InfinoSearchChecks.properties(mapping), fields);
+        return Collections.unmodifiableMap(fields);
+    });
+
+    private static Map<String, Field> fieldsOf(MappingMetadata mapping) {
+        return mapping == null ? Map.of() : FIELDS.get(mapping);
+    }
+
     /**
      * The token counts a search over {@code index}, mapped by {@code mapping},
      * asks for; null when it asks for none.
      */
     static InfinoTokenCounts of(Index index, MappingMetadata mapping, List<FieldAndFormat> docValueFields, List<FieldAndFormat> fetchFields) {
-        Map<String, Field> fields = new LinkedHashMap<>();
-        collect("", null, InfinoSearchChecks.properties(mapping), fields);
+        Map<String, Field> fields = fieldsOf(mapping);
         if (fields.isEmpty()) {
             return null;
         }
@@ -86,16 +97,13 @@ final class InfinoTokenCounts {
     }
 
     /**
-     * The token_count fields of a mapping's {@code properties} by full path,
-     * through objects and multi-fields, each with whether it keeps doc
-     * values. A nested object's fields are left out: their values are not
-     * the root document's.
+     * The token_count fields of {@code mapping} by full path, through objects
+     * and multi-fields, each with whether it keeps doc values. A nested
+     * object's fields are left out: their values are not the root document's.
      */
-    static Map<String, Boolean> fields(Map<String, Object> properties) {
-        Map<String, Field> fields = new LinkedHashMap<>();
-        collect("", null, properties, fields);
+    static Map<String, Boolean> fields(MappingMetadata mapping) {
         Map<String, Boolean> out = new LinkedHashMap<>();
-        fields.forEach((path, field) -> out.put(path, field.docValues()));
+        fieldsOf(mapping).forEach((path, field) -> out.put(path, field.docValues()));
         return out;
     }
 

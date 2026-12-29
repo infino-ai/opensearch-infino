@@ -74,6 +74,39 @@ public class InfinoPerMappingTests extends OpenSearchTestCase {
         assertEquals(List.of(a), reads);
     }
 
+    /** A search's threads ask for a kept value at once, so none waits for another. */
+    public void testAnUnboundedCacheReadsAKeptValueWithoutALock() throws Exception {
+        List<MappingMetadata> reads = new ArrayList<>();
+        InfinoPerMapping<String> kept = new InfinoPerMapping<>(m -> {
+            reads.add(m);
+            return m.source().string();
+        });
+        MappingMetadata a = mapping("a");
+        String value = kept.get(a);
+        String[] other = new String[1];
+        Thread reader = new Thread(() -> other[0] = kept.get(a));
+        synchronized (kept) {
+            reader.start();
+            reader.join(10_000);
+            assertSame("read while another thread holds the lock", value, other[0]);
+        }
+        assertEquals("read once", List.of(a), reads);
+    }
+
+    /** Indices made from one template hold equal mappings of their own, which are read once. */
+    public void testEqualMappingsShareOneValue() {
+        List<MappingMetadata> reads = new ArrayList<>();
+        InfinoPerMapping<String> kept = new InfinoPerMapping<>(m -> {
+            reads.add(m);
+            return m.source().string();
+        });
+        MappingMetadata a = mapping("a");
+        MappingMetadata again = mapping("a");
+        assertNotSame(a, again);
+        assertSame(kept.get(a), kept.get(again));
+        assertEquals(1, reads.size());
+    }
+
     /** A mapping's fields at any depth, an object's and a multi-field among them. */
     public void testFieldsAreCountedAtAnyDepth() {
         Map<String, Object> properties = Map.of(

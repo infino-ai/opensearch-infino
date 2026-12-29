@@ -11,6 +11,7 @@ import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.search.TopFieldDocs;
 import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.PriorityQueue;
 import org.opensearch.action.OriginalIndices;
 import org.opensearch.OpenSearchException;
 import org.opensearch.OpenSearchParseException;
@@ -98,11 +99,15 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 
 /**
  * Answers one {@code _search} for one Infino-backed index from its table,
@@ -1180,6 +1185,12 @@ public final class InfinoSearch {
         return plan.postWhere() == null ? count(plan.table(), q, cap) : count(plan.table(), q.withWhere(plan.hitWhere()), cap);
     }
 
+    /** The page of an index none of whose rows the merge would keep: its total alone, as {@link #page} counts it. */
+    private static Page countedOnly(Plan plan, SearchSourceBuilder source) {
+        boolean exact = trackTotal(source);
+        return new Page(List.of(), exact ? total(plan, countCap(source)) : 0, exact, Float.NaN);
+    }
+
     /** A page's rows, and its exact total when it was counted before them (null otherwise). */
     record CountedRows(List<Map<String, Object>> rows, Long total) {}
 
@@ -1309,31 +1320,100 @@ public final class InfinoSearch {
             return InfinoNative.sqlRows(unsortedStatement(plan, fetch, seqNoAndPrimaryTerm, wantsSource(source)));
         }
         boolean withSource = wantsSource(source);
-        List<Map<String, Object>> rows;
+        List<Map<String, Object>> rows = seqNoAndPrimaryTerm ? null : smallTablePage(plan, fetch, selectsSource(plan, fetch, Keyset.WHOLE, withSource));
         // The leading rows that carry their sources from the hit statement.
         int sourced;
-        if (splitsMissingTail(plan)) {
+        if (rows != null) {
+            inStatement[0] = sourceInSortedStatement(plan, fetch, Keyset.WHOLE) ? rows.size() : 0;
+            return rows;
+        }
+        Plan paged = pastBothZeros(plan);
+        if (splitsMissingTail(paged)) {
             // The rows past a present first sort value come first; the
             // rows missing it follow them all, so they are read only
             // when the first part leaves the page short.
             rows = InfinoNative.sqlRows(
-                hitStatement(plan, fetch, seqNoAndPrimaryTerm, Keyset.PRESENT, RANK_WINDOW, selectsSource(plan, fetch, Keyset.PRESENT, withSource))
+                hitStatement(paged, fetch, seqNoAndPrimaryTerm, Keyset.PRESENT, RANK_WINDOW, selectsSource(paged, fetch, Keyset.PRESENT, withSource))
             );
-            sourced = sourceInSortedStatement(plan, fetch, Keyset.PRESENT) ? rows.size() : 0;
+            sourced = sourceInSortedStatement(paged, fetch, Keyset.PRESENT) ? rows.size() : 0;
             if (rows.size() < fetch) {
                 rows = new ArrayList<>(rows);
                 rows.addAll(
                     InfinoNative.sqlRows(
-                        hitStatement(plan, fetch - rows.size(), seqNoAndPrimaryTerm, Keyset.MISSING, RANK_WINDOW, selectsSource(plan, fetch, Keyset.MISSING, withSource))
+                        hitStatement(paged, fetch - rows.size(), seqNoAndPrimaryTerm, Keyset.MISSING, RANK_WINDOW, selectsSource(paged, fetch, Keyset.MISSING, withSource))
                     )
                 );
             }
         } else {
-            rows = windowedRows(plan, fetch, seqNoAndPrimaryTerm, selectsSource(plan, fetch, Keyset.WHOLE, withSource));
-            sourced = sourceInSortedStatement(plan, fetch, Keyset.WHOLE) ? rows.size() : 0;
+            rows = windowedRows(paged, fetch, seqNoAndPrimaryTerm, selectsSource(paged, fetch, Keyset.WHOLE, withSource));
+            sourced = sourceInSortedStatement(paged, fetch, Keyset.WHOLE) ? rows.size() : 0;
         }
         inStatement[0] = sourced;
         return rows;
+    }
+
+    /**
+     * Every row the query keeps of a table of few rows, put in the page's
+     * order here: the engine reads them without planning a statement when they
+     * need no order. Null for a page that needs another read.
+     */
+    private static List<Map<String, Object>> smallTablePage(Plan plan, int fetch, boolean withSource) {
+        if (!sortsByColumns(plan)
+            || !InfinoAggregationProcessor.asksTable(plan)
+            || InfinoQueryTranslator.readsTextIndex(plan.hitWhere())
+            || InfinoQueryTranslator.joinsById(plan.hitWhere())) {
+            return null;
+        }
+        Long tableRows = InfinoNative.countFromIndex(plan.table(), InfinoQueryTranslator.ALL);
+        // A source is read only for a row on the page, and the engine plans any statement over more than MAX_WALKED_ROWS.
+        int most = Math.min(withSource ? fetch : Math.max(fetch, MAX_SMALL_TABLE_ROWS), InfinoAggregationProcessor.MAX_WALKED_ROWS);
+        if (tableRows == null || tableRows > most) {
+            return null;
+        }
+        Set<String> columns = new LinkedHashSet<>(List.of(InfinoQueryTranslator.OSID));
+        if (withSource) {
+            columns.add(InfinoQueryTranslator.SOURCE);
+        }
+        plan.sorts().forEach(s -> columns.add(s.name()));
+        InfinoRow.Page read = InfinoNative.sqlRowsWithin(
+            "SELECT "
+                + columns.stream().map(InfinoQueryTranslator::quoteIdent).collect(Collectors.joining(", "))
+                + " FROM "
+                + plan.query().from()
+                + " WHERE "
+                + plan.hitWhere()
+                + " LIMIT "
+                + (most + 1),
+            // A KiB a row, more for a page's sources.
+            withSource ? InfinoAggregationProcessor.MAX_WALKED_BYTES : most << 10
+        );
+        // Rows added since the count can pass the limit, and this read then misses some.
+        if (read == null || read.rows().size() > most) {
+            return null;
+        }
+        return inOrder(read.rows(), plan.sorts());
+    }
+
+    /** Whether {@code plan}'s page is a first page in the order of its table's own columns, with no collapse and no script field. */
+    static boolean sortsByColumns(Plan plan) {
+        return plan.searchAfter() == null
+            && plan.collapse() == null
+            && plan.scriptFields().isEmpty()
+            && !plan.sorts().isEmpty()
+            && plan.sorts().stream().allMatch(s -> s.expr().equals(InfinoQueryTranslator.quoteIdent(s.name())));
+    }
+
+    /** {@code rows} as a statement orders them by {@code sorts}, each a column the rows hold. */
+    static List<Map<String, Object>> inOrder(List<Map<String, Object>> rows, List<SortSpec> sorts) {
+        return rows.stream().sorted((a, b) -> {
+            for (SortSpec s : sorts) {
+                int c = compareInSort(s, a.get(s.name()), s, b.get(s.name()));
+                if (c != 0) {
+                    return c;
+                }
+            }
+            return 0;
+        }).toList();
     }
 
     /**
@@ -1607,7 +1687,8 @@ public final class InfinoSearch {
                 );
                 rows = read.rows();
                 counted = read.total();
-                shortPage = chosen[0] < fetch && shortPageIsTotal(plan);
+                // More rows than the page asked for are every row the query keeps (smallTablePage).
+                shortPage = chosen[0] != fetch && shortPageIsTotal(plan);
             }
         } catch (RuntimeException | Error e) {
             // A page that fails waits out its count rather than leave it running past the request.
@@ -1626,16 +1707,14 @@ public final class InfinoSearch {
             // Already counting: it is not left running past the request.
             total = besideTotal(InfinoServices.await(beside), rows.size());
         } else if (exact && shortPage) {
-            total = rows.size();
+            total = chosen[0] > fetch ? chosen[0] : rows.size();
         } else if (exact) {
             total = total(plan, cap);
         } else {
             total = rows.size();
         }
 
-        boolean withSource = returnsSource(source);
-        List<FieldAndFormat> docValueFields = requestedFields(source.docValueFields(), null);
-        List<FieldAndFormat> fetchFields = requestedFields(null, source.fetchFields());
+        boolean fills = wantsSource(source);
         boolean version = Boolean.TRUE.equals(source.version());
         SearchShardTarget target = target(index);
         List<SearchHit> hits = new ArrayList<>();
@@ -1650,12 +1729,8 @@ public final class InfinoSearch {
         boolean tracked = scoresBesideSort(plan, source);
         Map<String, Object> trackedScores = tracked ? trackedScores(plan, rows, unsourcedRows, end) : null;
         Map<String, List<String>> ignored = ignored(plan.query().table(), plan.cols(), rows, end);
-        CopyTargets copies = CopyTargets.of(plan.table(), docValueFields, fetchFields, plan.cols());
-        // A deferred page reads its copy_to targets' indexed values only for the
-        // hits the merge keeps (Unfilled.fill), not for every hit of the window.
-        Map<String, Map<String, Object>> indexed = deferred ? Map.of() : indexedValues(plan, copies, pageIds(rows, end));
-        // A deferred page reads its mapping for the fill only when the merge chooses one of its hits.
-        Fill fill = deferred ? null : Fill.of(index, plan, source, docValueFields, fetchFields, copies, indexed);
+        // A deferred page works out what its hits are filled with only when the merge chooses one of them (Unfilled.fill).
+        Fill fill = deferred ? null : Fill.of(index, plan, source, pageIds(rows, end));
         List<Pending> pending = new ArrayList<>();
         int unsourced = 0;
         for (int i = 0; i < end; i++) {
@@ -1722,7 +1797,7 @@ public final class InfinoSearch {
                 );
                 h.setPrimaryTerm(InfinoDocumentVersion.PRIMARY_TERM);
             }
-            if (i >= unsourcedRows && (withSource || !docValueFields.isEmpty() || !fetchFields.isEmpty())) {
+            if (i >= unsourcedRows && fills) {
                 if (deferred) {
                     pending.add(new Pending(h, row, ignoredFields));
                 } else {
@@ -1765,7 +1840,7 @@ public final class InfinoSearch {
             float best = bestScore(plan);
             maxScore = Float.isNaN(maxScore) ? best : Float.isNaN(best) ? maxScore : Math.max(maxScore, best);
         }
-        Unfilled unfilled = deferred ? new Unfilled(index, plan, source, docValueFields, fetchFields, copies, pending) : null;
+        Unfilled unfilled = deferred ? new Unfilled(index, plan, source, pending) : null;
         return new Page(hits, total, exact || plan.vector() != null, maxScore, unsourced, Math.max(hits.size(), chosen[0]), unfilled);
     }
 
@@ -1788,16 +1863,12 @@ public final class InfinoSearch {
         Set<String> nested,
         InfinoTokenCounts tokenCounts
     ) {
-        static Fill of(
-            Index index,
-            Plan plan,
-            SearchSourceBuilder source,
-            List<FieldAndFormat> docValueFields,
-            List<FieldAndFormat> fetchFields,
-            CopyTargets copies,
-            Map<String, Map<String, Object>> indexed
-        ) {
+        /** What filling the documents {@code ids} takes, their copy_to targets' indexed values read in one call. */
+        static Fill of(Index index, Plan plan, SearchSourceBuilder source, List<String> ids) {
             boolean withSource = returnsSource(source);
+            List<FieldAndFormat> docValueFields = requestedFields(source.docValueFields(), null);
+            List<FieldAndFormat> fetchFields = requestedFields(null, source.fetchFields());
+            CopyTargets copies = CopyTargets.of(plan.table(), docValueFields, fetchFields, plan.cols());
             InfinoMappingSource stored = withSource || !fetchFields.isEmpty()
                 ? InfinoMappingSource.of(mapping(index))
                 : InfinoMappingSource.WHOLE;
@@ -1819,7 +1890,7 @@ public final class InfinoSearch {
                 docValueFields,
                 fetchFields,
                 copies,
-                indexed,
+                indexedValues(plan, copies, ids),
                 nested,
                 tokenCounts
             );
@@ -1852,7 +1923,8 @@ public final class InfinoSearch {
                 copies,
                 indexed.getOrDefault(id, Map.of()),
                 plan.access(),
-                nested
+                nested,
+                path -> InfinoNative.maps(plan.table(), path)
             );
             if (tokenCounts != null) {
                 tokenCounts.add(h, id, src);
@@ -1866,6 +1938,9 @@ public final class InfinoSearch {
             }
         }
     }
+
+    /** How many hits of one index a thread fills before it takes more: enough that parsing their sources outweighs handing them over. */
+    private static final int HITS_FILLED_TOGETHER = 10;
 
     /** A hit its page left unfilled: its row, and the fields its document ignored. */
     record Pending(SearchHit hit, Map<String, Object> row, List<String> ignoredFields) {}
@@ -1881,9 +1956,6 @@ public final class InfinoSearch {
         Index index,
         Plan plan,
         SearchSourceBuilder source,
-        List<FieldAndFormat> docValueFields,
-        List<FieldAndFormat> fetchFields,
-        CopyTargets copies,
         List<Pending> pending
     ) {
         /**
@@ -1907,16 +1979,24 @@ public final class InfinoSearch {
                 }
             }
             Map<String, String> sources = ids.isEmpty() ? Map.of() : InfinoNative.sources(plan.table(), ids);
-            Map<String, Map<String, Object>> indexed = indexedValues(plan, copies, keptIds);
-            Fill fill = Fill.of(index, plan, source, docValueFields, fetchFields, copies, indexed);
-            for (Pending p : kept) {
+            Function<Pending, String> sourceOf = p -> {
                 Object read = p.row().get(InfinoQueryTranslator.SOURCE);
-                String src = read != null ? String.valueOf(read) : sources.get(p.hit().getId());
-                if (src == null) {
-                    return false;
-                }
-                fill.hit(p.hit(), p.hit().getId(), src, p.ignoredFields());
+                return read != null ? String.valueOf(read) : sources.get(p.hit().getId());
+            };
+            if (kept.stream().anyMatch(p -> sourceOf.apply(p) == null)) {
+                return false;
             }
+            Fill fill = Fill.of(index, plan, source, keptIds);
+            // Token counts are gathered over the hits, so those are filled on one thread.
+            int together = fill.tokenCounts() == null ? HITS_FILLED_TOGETHER : kept.size();
+            List<List<Pending>> parts = new ArrayList<>();
+            for (int from = 0; from < kept.size(); from += together) {
+                parts.add(kept.subList(from, Math.min(kept.size(), from + together)));
+            }
+            eachIndex(parts, part -> {
+                part.forEach(p -> fill.hit(p.hit(), p.hit().getId(), sourceOf.apply(p), p.ignoredFields()));
+                return true;
+            });
             fill.done();
             return true;
         }
@@ -2200,6 +2280,9 @@ public final class InfinoSearch {
         return plan.collapse() == null && (!plan.sorts().isEmpty() || rankedInWindow(plan));
     }
 
+    /** Most rows of a table read in full to sort or count them here: past about this many, reading them costs more than planning a statement. */
+    static final int MAX_SMALL_TABLE_ROWS = 1024;
+
     /** Most rows a sorted page reads with their sources in its hit statement ({@link #sourceInSortedStatement}). */
     static final int SORTED_SOURCE_ROWS = 100;
 
@@ -2248,16 +2331,54 @@ public final class InfinoSearch {
     }
 
     /**
+     * {@code plan} resumed after both zeros when its search_after is the first
+     * one alone and no row of the table holds the other: the rows left are
+     * then one range, which the range index reads without the rest.
+     */
+    private static Plan pastBothZeros(Plan plan) {
+        Object[] after = plan.searchAfter();
+        if (after == null || after.length != 1 || !otherZeroFollows(plan.sorts().get(0), after[0]) || !InfinoAggregationProcessor.asksTable(plan)) {
+            return plan;
+        }
+        SortSpec s = plan.sorts().get(0);
+        if (!s.expr().equals(InfinoQueryTranslator.quoteIdent(s.name()))) {
+            return plan;
+        }
+        Object other = s.desc() ? -0.0 : 0.0;
+        List<Map<String, Object>> nearest = InfinoNative.sqlRows(
+            "SELECT " + s.expr() + " FROM " + plan.query().from() + " WHERE " + s.expr() + (s.desc() ? " >= 0 ORDER BY " : " <= 0 ORDER BY ") + s.expr()
+                + (s.desc() ? " ASC" : " DESC") + " NULLS LAST LIMIT 1"
+        );
+        if (!nearest.isEmpty() && other.equals(((Number) nearest.get(0).get(s.name())).doubleValue())) {
+            return plan;
+        }
+        return new Plan(
+            plan.table(), plan.cols(), plan.query(), plan.sorts(), plan.vector(), plan.postWhere(), plan.collapse(), new Object[] { other },
+            plan.scriptFields(), plan.access(), plan.nowMillis(), plan.required()
+        );
+    }
+
+    /** Whether the other zero comes after {@code value}, a zero, in the order of {@code s}, which puts -0.0 before 0.0. */
+    private static boolean otherZeroFollows(SortSpec s, Object value) {
+        if (s.type() != SqlType.FLOAT || value == null) {
+            return false;
+        }
+        Double after = SortSpec.floating(value, false);
+        return after != null && after == 0 && Double.compare(after, 0) < 0 != s.desc();
+    }
+
+    /**
      * Whether {@code part} of {@code plan}'s rows adds at most a range on the
      * first sort's column: the whole of a page with no search_after, or the
      * present part of one after the first sort's value alone
-     * ({@code s < v}). A search_after that also carries the row id adds an
+     * ({@code s < v}), unless that is a zero with the other zero still to
+     * come. A search_after that also carries the row id adds an
      * {@code OR} of the two ({@link #keysetPredicate}), and the rows missing
      * the value are in no range index.
      */
     private static boolean keysetIsARange(Plan plan, Keyset part) {
         Object[] after = plan.searchAfter();
-        return part == Keyset.WHOLE ? after == null : part == Keyset.PRESENT && after != null && after.length == 1;
+        return part == Keyset.WHOLE ? after == null : part == Keyset.PRESENT && after != null && after.length == 1 && !otherZeroFollows(plan.sorts().get(0), after[0]);
     }
 
     /**
@@ -2305,9 +2426,13 @@ public final class InfinoSearch {
         return stored.fetchFields() && stored.fieldNames() != null && stored.fieldNames().contains(SourceFieldMapper.NAME);
     }
 
+    private static boolean namesAny(List<FieldAndFormat> fields) {
+        return fields != null && !fields.isEmpty();
+    }
+
     /** Whether a hit needs its source: to return it, or to read requested fields from it. */
     private static boolean wantsSource(SearchSourceBuilder source) {
-        return returnsSource(source) || !requestedFields(source.docValueFields(), source.fetchFields()).isEmpty();
+        return returnsSource(source) || namesAny(source.docValueFields()) || namesAny(source.fetchFields());
     }
 
     /**
@@ -3002,8 +3127,18 @@ public final class InfinoSearch {
                     throw new IllegalArgumentException("[infino] search_after value [" + value + "] is not a " + s.type().name().toLowerCase(Locale.ROOT));
                 }
                 String past = col + (s.desc() ? " < " : " > ") + lit;
-                strict = s.nullsFirst() || i == 0 && part == Keyset.PRESENT ? past : "(" + past + " OR " + col + " IS NULL)";
                 same = col + " = " + lit;
+                if (s.type() == SqlType.FLOAT && Double.parseDouble(value.toString()) == 0) {
+                    // The order puts -0.0 before 0.0, which a comparison takes as equal: dividing by them tells them apart.
+                    boolean negative = Double.compare(Double.parseDouble(value.toString()), 0) < 0;
+                    String negatives = "(" + same + " AND 1 / CAST(" + col + " AS DOUBLE) < 0)";
+                    String positives = "(" + same + " AND 1 / CAST(" + col + " AS DOUBLE) > 0)";
+                    same = negative ? negatives : positives;
+                    if (otherZeroFollows(s, value)) {
+                        past = "(" + past + " OR " + (s.desc() ? negatives : positives) + ")";
+                    }
+                }
+                strict = s.nullsFirst() || i == 0 && part == Keyset.PRESENT ? past : "(" + past + " OR " + col + " IS NULL)";
             }
             List<String> conj = new ArrayList<>(equal);
             conj.add(strict);
@@ -3036,7 +3171,7 @@ public final class InfinoSearch {
     }
 
     /** Whether the request asks for the exact total (the default, and what dashboards send). */
-    private static boolean trackTotal(SearchSourceBuilder source) {
+    static boolean trackTotal(SearchSourceBuilder source) {
         Integer upTo = source.trackTotalHitsUpTo();
         return upTo == null || upTo != SearchContext.TRACK_TOTAL_HITS_DISABLED;
     }
@@ -3114,7 +3249,8 @@ public final class InfinoSearch {
         CopyTargets copies,
         List<Map<String, Object>> rows,
         long bucketCount,
-        Index index
+        Index index,
+        String table
     ) {
         boolean withSource = fetchSource == null || fetchSource.fetchSource();
         InfinoMappingSource stored = (withSource || !fetchFields.isEmpty()) && index != null
@@ -3153,7 +3289,7 @@ public final class InfinoSearch {
                             h.sourceRef(shown);
                         }
                     }
-                    fillRequested(h, src, stored, ranges, docValueFields, fetchFields, cols, ignoredFields, copies, row, access, nested);
+                    fillRequested(h, src, stored, ranges, docValueFields, fetchFields, cols, ignoredFields, copies, row, access, nested, path -> InfinoNative.maps(table, path));
                     if (tokenCounts != null) {
                         tokenCounts.add(h, id.toString(), src);
                     }
@@ -3276,12 +3412,13 @@ public final class InfinoSearch {
         Map<String, Object> indexed,
         InfinoAccess access
     ) {
-        fillRequested(h, src, stored, ranges, docValueFields, fetchFields, cols, ignored, copies, indexed, access, Set.of());
+        fillRequested(h, src, stored, ranges, docValueFields, fetchFields, cols, ignored, copies, indexed, access, Set.of(), path -> false);
     }
 
     /**
      * {@link #fillRequested}, with {@code nested} the mapping's nested object
-     * paths (see {@link InfinoSearchChecks#nestedPaths}).
+     * paths (see {@link InfinoSearchChecks#nestedPaths}) and {@code mapped}
+     * whether it has a field at a path ({@link InfinoNative#maps}).
      */
     static void fillRequested(
         SearchHit h,
@@ -3295,7 +3432,8 @@ public final class InfinoSearch {
         CopyTargets copies,
         Map<String, Object> indexed,
         InfinoAccess access,
-        Set<String> nested
+        Set<String> nested,
+        Predicate<String> mapped
     ) {
         Map<String, Object> flat = null;
         if (!docValueFields.isEmpty()) {
@@ -3314,12 +3452,12 @@ public final class InfinoSearch {
                     }
                 }
             }
-            fillFields(h, docValues, docValueFields, cols, copies.rules(), true, nested);
+            fillFields(h, docValues, docValueFields, cols, copies.rules(), true, nested, mapped);
         }
         if (!fetchFields.isEmpty() && stored.enabled()) {
             if (ranges.isEmpty()) {
                 Map<String, Object> fetched = flat != null && stored.whole() ? flat : withoutIgnored(flat(stored.kept(src)), ignored);
-                fillFields(h, withSourcePaths(fetched, copies), fetchFields, cols, copies.rules(), false, nested);
+                fillFields(h, withSourcePaths(fetched, copies), fetchFields, cols, copies.rules(), false, nested, mapped);
                 return;
             }
             Map<String, Object> kept = XContentHelper.convertToMap(new BytesArray(stored.kept(src)), true, MediaTypeRegistry.JSON).v2();
@@ -3327,7 +3465,7 @@ public final class InfinoSearch {
             flatten("", kept, fetched);
             fetched = withoutIgnored(fetched, ignored);
             fetched.keySet().removeIf(ranges::covers);
-            fillFields(h, withSourcePaths(fetched, copies), fetchFields, cols, copies.rules(), false, nested);
+            fillFields(h, withSourcePaths(fetched, copies), fetchFields, cols, copies.rules(), false, nested, mapped);
             ranges.fill(h, kept, ignored);
         }
     }
@@ -3757,7 +3895,8 @@ public final class InfinoSearch {
      * ({@code cert.notAfter} of {@code "cert": [{...}, {...}]}), which the
      * leaves keep whole at the array's path, carries the values every object
      * holds there ({@link #valuesAt}), as stock's mapper indexed each object
-     * of the array under the field. For {@code docvalue_fields} that fallback
+     * of the array under the field. The array's own path has no value, and a
+     * pattern matches the fields under it. For {@code docvalue_fields} that fallback
      * stops where the array's path maps as {@code nested}: stock keeps each
      * nested object in a document of its own, so a top-level hit has no doc
      * value under one. {@code fields} reads the source, which holds every
@@ -3770,7 +3909,8 @@ public final class InfinoSearch {
         Map<String, Column> cols,
         Map<String, InfinoSourceRule> rules,
         boolean docValues,
-        Set<String> nested
+        Set<String> nested,
+        Predicate<String> mapped
     ) {
         List<Map.Entry<String, Column>> aliases = InfinoNative.aliases(cols);
         for (FieldAndFormat f : fields) {
@@ -3778,16 +3918,26 @@ public final class InfinoSearch {
             boolean pattern = Regex.isSimpleMatchPattern(f.field);
             if (!pattern) {
                 // A plain name matches only the leaf of that path: one lookup, not a match against every leaf.
-                if (flat.containsKey(f.field) && !(docValues && underNested(f.field, nested))) {
+                found = flat.containsKey(f.field);
+                if (found && !(docValues && underNested(f.field, nested)) && !unmappedObjects(flat, f.field, cols, mapped)) {
                     fillField(h, f.field, flat.get(f.field), cols.get(f.field), rules.get(f.field), f.format, docValues);
-                    found = true;
                 }
             } else {
                 for (Map.Entry<String, Object> e : flat.entrySet()) {
                     if (docValues && underNested(e.getKey(), nested)) {
                         continue;
                     }
-                    if (Regex.simpleMatch(f.field, e.getKey())) {
+                    if (unmappedObjects(flat, e.getKey(), cols, mapped)) {
+                        for (String under : cols.keySet()) {
+                            boolean fills = !(docValues && underNested(under, nested));
+                            if (fills && under.startsWith(e.getKey() + ".") && Regex.simpleMatch(f.field, under)) {
+                                List<Object> inObjects = valuesAt(flat, under);
+                                if (!inObjects.isEmpty()) {
+                                    fillField(h, under, inObjects, cols.get(under), rules.get(under), f.format, docValues);
+                                }
+                            }
+                        }
+                    } else if (Regex.simpleMatch(f.field, e.getKey())) {
                         fillField(h, e.getKey(), e.getValue(), cols.get(e.getKey()), rules.get(e.getKey()), f.format, docValues);
                         found = true;
                     }
@@ -3899,6 +4049,14 @@ public final class InfinoSearch {
         return out;
     }
 
+    /** Whether {@code flat} holds an array of objects at {@code path} that no field is mapped at: only the fields under it have values. */
+    private static boolean unmappedObjects(Map<String, Object> flat, String path, Map<String, Column> cols, Predicate<String> mapped) {
+        return flat.get(path) instanceof List<?> list
+            && !cols.containsKey(path)
+            && !mapped.test(path)
+            && leaves(list, new ArrayList<>()).stream().anyMatch(Map.class::isInstance);
+    }
+
     /** The leaves of the source {@code src} by dotted path ({@link #flatten}). */
     private static Map<String, Object> flat(String src) {
         Map<String, Object> flat = new LinkedHashMap<>();
@@ -3991,18 +4149,13 @@ public final class InfinoSearch {
     record IndexAnswer(Plan plan, Page page, InfinoAggregationProcessor.Counted counted, InfinoAggregationProcessor.KeptRows kept, boolean early) {}
 
     /**
-     * {@code read} applied to each of {@code indices} (or one value for each), all at once: the first
-     * on the calling thread and the others on the node's
-     * {@link InfinoPlugin#SEARCH_POOL}, under the request's thread context.
-     * A search over the many indices a time-rotated layout names (one per
-     * hour or day) then takes about as long as its slowest index, not their
-     * sum. The answers come back in the order of {@code indices}. When any
-     * fails, every one still running is waited for, so none outlives the
-     * request, and the failure of the first index that failed, in that
-     * order, is thrown as it was raised, the others suppressed into it. A
-     * pool that turns one away (its queue full) fails the search with that
-     * rejection, which answers 429. In turn on the calling thread with one
-     * index, or with no thread pool bound (a unit test).
+     * {@code read} applied to each of {@code indices} (or one value for each)
+     * by the calling thread and those the node's {@link InfinoPlugin#SEARCH_POOL}
+     * gives, under the request's thread context, each taking the next index
+     * until none is left, so a full pool slows a search and does not refuse
+     * it. The answers keep the order of {@code indices}. When any fails the
+     * others are still read, so none outlives the request, and the first
+     * failure in that order is thrown with the others suppressed into it.
      */
     static <K, T> List<T> eachIndex(List<K> indices, Function<K, T> read) {
         ThreadPool pools = InfinoServices.threadPool();
@@ -4013,30 +4166,46 @@ public final class InfinoSearch {
             }
             return out;
         }
-        List<CompletableFuture<T>> started = new ArrayList<>(indices.size());
-        Throwable first = null;
-        T own = null;
-        try {
-            for (K index : indices.subList(1, indices.size())) {
-                started.add(CompletableFuture.supplyAsync(() -> read.apply(index), pools.executor(InfinoPlugin.SEARCH_POOL)));
+        List<CompletableFuture<T>> answers = indices.stream().map(index -> new CompletableFuture<T>()).toList();
+        AtomicInteger next = new AtomicInteger();
+        // A task the pool starts late finds no reader, so one left in its queue keeps none of the answers in memory.
+        AtomicReference<Runnable> reader = new AtomicReference<>(() -> {
+            for (int i = next.getAndIncrement(); i < answers.size(); i = next.getAndIncrement()) {
+                try {
+                    answers.get(i).complete(read.apply(indices.get(i)));
+                } catch (Throwable e) {
+                    answers.get(i).completeExceptionally(e);
+                }
             }
-            own = read.apply(indices.get(0));
-        } catch (RuntimeException | Error e) {
-            first = e;
+        });
+        Runnable task = () -> {
+            Runnable left = reader.get();
+            if (left != null) {
+                left.run();
+            }
+        };
+        try {
+            for (int i = Math.min(indices.size() - 1, pools.info(InfinoPlugin.SEARCH_POOL).getMax()); i > 0; i--) {
+                pools.executor(InfinoPlugin.SEARCH_POOL).execute(task);
+            }
+        } catch (RejectedExecutionException e) {
+            // The threads the pool gave, and this one, read every index.
         }
+        task.run();
+        Throwable first = null;
         List<T> out = new ArrayList<>(indices.size());
-        out.add(own);
-        for (CompletableFuture<T> future : started) {
+        for (CompletableFuture<T> answer : answers) {
             if (first != null) {
-                InfinoServices.drain(future, first);
+                InfinoServices.drain(answer, first);
                 continue;
             }
             try {
-                out.add(InfinoServices.await(future));
+                out.add(InfinoServices.await(answer));
             } catch (RuntimeException | Error e) {
                 first = e;
             }
         }
+        reader.set(null);
         if (first != null) {
             // Only a RuntimeException or an Error is caught above.
             if (first instanceof RuntimeException r) {
@@ -4089,50 +4258,68 @@ public final class InfinoSearch {
     }
 
     /**
-     * The number of rows the request matches, or {@code cap} when it matches at
-     * least that many. A predicate that reads the token index is counted under
-     * a LIMIT, so the scan stops at the cap instead of matching every row: from
-     * the token index itself when it is filters and one OR of plain-words text
-     * clauses ({@link InfinoQueryTranslator#textCountStatement}). A condition
-     * on the table's columns keeps the engine's count when the engine answers
-     * it from a range index ({@link InfinoNative#countFromIndex}); under a cap,
-     * any other is 0 with no statement when the table's statistics rule out
-     * every row ({@link InfinoNative#mayMatch}), and is otherwise counted under
-     * the same LIMIT.
+     * The number of rows the request matches; a statement stops counting at
+     * {@code cap}, a count from an index may pass it. A predicate that reads
+     * the token index is counted from that index itself when it is filters and
+     * one OR of plain-words text clauses
+     * ({@link InfinoQueryTranslator#textCountStatement}). A condition on the
+     * table's columns plans no statement when a range index counts it, the
+     * table's statistics rule every row out, or the table has few rows
+     * ({@link #countWithoutPlan}).
      */
     static long count(String table, Translation q, long cap) {
-        if (cap != Long.MAX_VALUE && q.principal() == null) {
-            if (InfinoQueryTranslator.readsTextIndex(q.where())) {
-                String fromIndex = InfinoQueryTranslator.textCountStatement(q.table(), q.where(), cap);
-                if (fromIndex != null) {
-                    return firstCount(InfinoNative.sqlRows(fromIndex));
-                }
-            } else {
-                // One interval of a range-indexed column: the engine counts it from the index, with no statement.
-                Long indexed = InfinoNative.countFromIndex(table, q.where());
-                if (indexed != null) {
-                    return indexed;
-                }
-                // The table's statistics rule every row out, as the statement's scan would before
-                // reading a file: no statement is planned. A search over many daily indices asks this
-                // of each, and most hold no row of a narrow query.
-                if (!InfinoQueryTranslator.ALL.equals(q.where()) && !InfinoNative.mayMatch(table, q.where())) {
-                    return 0;
-                }
-            }
-            return firstCount(
-                InfinoNative.sqlRows("SELECT COUNT(*) AS c FROM (SELECT 1 AS one FROM " + q.from() + " WHERE " + q.where() + " LIMIT " + cap + ") capped")
-            );
-        }
-        if (q.principal() != null && InfinoQueryTranslator.ALL.equals(q.where())) {
+        String where = q.where();
+        if (q.principal() != null) {
             // A bare text query: the engine counts its matches without materializing them.
-            return InfinoNative.count(table, q.principal().column(), q.principal().query(), q.principal().mode());
+            return InfinoQueryTranslator.ALL.equals(where)
+                ? InfinoNative.count(table, q.principal().column(), q.principal().query(), q.principal().mode())
+                : firstCount(InfinoNative.sqlRows("SELECT COUNT(*) AS c FROM " + q.from() + " WHERE " + where));
         }
-        if (q.principal() == null) {
-            // A condition on the table's columns: the engine counts a range from its range index, with no statement.
-            return InfinoNative.countWhere(table, List.of(q.where()))[0];
+        if (!InfinoQueryTranslator.readsTextIndex(where)) {
+            Long unplanned = countWithoutPlan(table, q);
+            if (unplanned != null) {
+                return unplanned;
+            }
+        } else if (cap != Long.MAX_VALUE) {
+            String fromIndex = InfinoQueryTranslator.textCountStatement(q.table(), where, cap);
+            if (fromIndex != null) {
+                return firstCount(InfinoNative.sqlRows(fromIndex));
+            }
         }
-        return firstCount(InfinoNative.sqlRows("SELECT COUNT(*) AS c FROM " + q.from() + " WHERE " + q.where()));
+        if (cap == Long.MAX_VALUE) {
+            return InfinoNative.countWhere(table, List.of(where))[0];
+        }
+        return firstCount(
+            InfinoNative.sqlRows("SELECT COUNT(*) AS c FROM (SELECT 1 AS one FROM " + q.from() + " WHERE " + where + " LIMIT " + cap + ") capped")
+        );
+    }
+
+    /**
+     * The rows a condition on the table's columns keeps, where no statement
+     * need be planned: from a range index, none by the table's statistics, or
+     * by reading the row ids of a table of few rows. Null otherwise.
+     */
+    private static Long countWithoutPlan(String table, Translation q) {
+        String where = q.where();
+        Long indexed = InfinoNative.countFromIndex(table, where);
+        if (indexed != null || InfinoQueryTranslator.ALL.equals(where)) {
+            return indexed;
+        }
+        if (!InfinoNative.mayMatch(table, where)) {
+            return 0L;
+        }
+        if (InfinoNative.hosted() || !q.from().equals(InfinoQueryTranslator.quoteIdent(table)) || InfinoQueryTranslator.joinsById(where)) {
+            return null;
+        }
+        Long tableRows = InfinoNative.countFromIndex(table, InfinoQueryTranslator.ALL);
+        if (tableRows == null || tableRows > MAX_SMALL_TABLE_ROWS) {
+            return null;
+        }
+        int rows = InfinoNative.sqlRows(
+            "SELECT " + InfinoQueryTranslator.quoteIdent(InfinoSql.ROW_ID) + " FROM " + q.from() + " WHERE " + where + " LIMIT " + (MAX_SMALL_TABLE_ROWS + 1)
+        ).size();
+        // Rows added since the table's count can pass the limit, and this read then misses some.
+        return rows > MAX_SMALL_TABLE_ROWS ? null : (long) rows;
     }
 
     /** The count {@code c} of a {@code SELECT COUNT(*) AS c} statement's rows; 0 for none. */
@@ -4331,10 +4518,10 @@ public final class InfinoSearch {
         // stands for one shard here, as the response counts them.
         List<Index> indices = new ArrayList<>(named.size());
         List<ShardSearchFailure> failures = new ArrayList<>();
-        boolean aggregates = source.aggregations() != null && source.aggregations().count() > 0;
+        Set<InfinoSearchChecks.FieldRead> fieldReads = InfinoSearchChecks.fieldReads(source);
         for (Index index : named) {
-            // Only an aggregation reads the mapping here: a search with none parses no mapping for it.
-            String why = aggregates ? InfinoSearchChecks.unaggregatable(source, InfinoSearchChecks.properties(mapping(index))) : null;
+            // Only an aggregation's fields are looked up here: a search with none parses no mapping for it.
+            String why = fieldReads.isEmpty() ? null : InfinoSearchChecks.unaggregatable(fieldReads, mapping(index));
             if (why == null) {
                 indices.add(index);
             } else {
@@ -4380,7 +4567,7 @@ public final class InfinoSearch {
         List<Long> readRows = new ArrayList<>();
         // Those rows themselves, in the same order; null for an index whose rows were not read.
         List<InfinoAggregationProcessor.KeptRows> readKept = new ArrayList<>();
-        List<SortSpec> sorts = List.of();
+        Map<String, List<SortSpec>> sorts = new HashMap<>();
         boolean terminatedEarly = false;
         // Each index is read on its own (its plan, page and aggregations), all
         // at once (eachIndex), and their answers are then taken in the order
@@ -4401,7 +4588,10 @@ public final class InfinoSearch {
         // total and counts each index below.
         AtomicInteger keptCount = new AtomicInteger();
         AtomicBoolean droppedRows = new AtomicBoolean();
-        List<IndexAnswer> answers = eachIndex(indices, index -> {
+        // A scroll resumes each index from the last hit read of it, so it reads them all.
+        InfinoPageReach reach = indices.size() > 1 && scrollId == null && after == null ? InfinoPageReach.of(source) : null;
+        List<Index> order = reach == null ? indices : reach.inReadingOrder(indices, tableOf);
+        List<IndexAnswer> answered = eachIndex(order, index -> {
             SearchSourceBuilder perIndex = after == null || after.get(index) == null ? source : withSearchAfter(source, after.get(index));
             Plan plan = plan(tableOf.apply(index), perIndex, now, accessOf.apply(index));
             if (after != null && plan.ranksByScore()) {
@@ -4418,7 +4608,7 @@ public final class InfinoSearch {
             // from this one's last hits (the cursor below).
             // One index's window is cut from its own page (merge): the hits before it need no source.
             int sourceFrom = indices.size() == 1 ? Math.max(0, perIndex.from()) : 0;
-            Page page = page(
+            Page page = reach != null && reach.rulesOut(plan) ? countedOnly(plan, perIndex) : page(
                 index,
                 plan,
                 perIndex,
@@ -4428,6 +4618,9 @@ public final class InfinoSearch {
                 sourceFrom,
                 deferFill && indices.size() > 1
             );
+            if (reach != null) {
+                reach.add(plan, page.hits());
+            }
             InfinoAggregationProcessor.Counted counted = null;
             InfinoAggregationProcessor.KeptRows kept = null;
             // Only an aggregation over every index reads the rows again, once all indices are read.
@@ -4485,6 +4678,14 @@ public final class InfinoSearch {
             }
             return new IndexAnswer(plan, page, counted, kept, terminated != null && terminated.early());
         });
+        List<IndexAnswer> answers = answered;
+        if (reach != null) {
+            Map<Index, IndexAnswer> byIndex = new HashMap<>();
+            for (int i = 0; i < order.size(); i++) {
+                byIndex.put(order.get(i), answered.get(i));
+            }
+            answers = indices.stream().map(byIndex::get).toList();
+        }
         if (!builders.isEmpty() && answers.stream().allMatch(a -> a.counted() == null)) {
             // No index holds a row the query keeps: the first index the search
             // reads answers the aggregations over none, so the response carries
@@ -4511,7 +4712,7 @@ public final class InfinoSearch {
                 readRows.add(answer.counted() == null ? 0L : answer.counted().total());
                 readKept.add(answer.kept());
             }
-            sorts = answer.plan().sorts();
+            sorts.put(index.getName(), answer.plan().sorts());
             if (answer.counted() != null) {
                 aggs.add(answer.counted().aggregations());
                 if (reads.contains(index)) {
@@ -4858,45 +5059,76 @@ public final class InfinoSearch {
     private static SearchHits merge(
         List<Page> pages,
         SearchSourceBuilder source,
-        List<SortSpec> sorts,
+        Map<String, List<SortSpec>> sorts,
         TotalHits fixedTotal,
         List<String> collapsedOn
     ) {
         long total = 0;
         boolean exact = true;
         float maxScore = Float.NaN;
-        List<SearchHit> all = new ArrayList<>();
-        Map<SearchHit, Object> collapseValues = new IdentityHashMap<>();
-        for (int i = 0; i < pages.size(); i++) {
-            Page p = pages.get(i);
-            if (collapsedOn != null) {
-                for (SearchHit h : p.hits()) {
-                    collapseValues.put(h, InfinoQueryPhaseSearcher.collapseValue(h, collapsedOn.get(i)));
-                }
-            }
+        for (Page p : pages) {
             total += p.total();
             exact &= p.exact();
-            all.addAll(p.hits());
             if (!Float.isNaN(p.maxScore())) {
                 maxScore = Float.isNaN(maxScore) ? p.maxScore() : Math.max(maxScore, p.maxScore());
             }
         }
-        if (pages.size() > 1) {
-            boolean sorted = all.stream().anyMatch(h -> h.getSortValues().length > 0);
-            Comparator<SearchHit> byScore = sortsByScoreAscending(source)
-                ? Comparator.comparing(SearchHit::getScore)
-                : Comparator.comparing(SearchHit::getScore, Comparator.reverseOrder());
-            all.sort(sorted ? bySortValues(sorts) : byScore);
-            if (collapsedOn != null) {
-                Set<Object> shown = new HashSet<>();
-                all.removeIf(h -> !shown.add(collapseValues.get(h)));
-            }
-        }
+        boolean sorted = pages.stream().flatMap(p -> p.hits().stream()).anyMatch(h -> h.getSortValues().length > 0);
+        Comparator<SearchHit> byScore = sortsByScoreAscending(source)
+            ? Comparator.comparing(SearchHit::getScore)
+            : Comparator.comparing(SearchHit::getScore, Comparator.reverseOrder());
         int from = Math.max(0, source.from());
         int size = source.size() < 0 ? DEFAULT_SIZE : source.size();
-        all = all.subList(Math.min(from, all.size()), Math.min(all.size(), from + size));
+        List<SearchHit> all = firstHits(pages, sorted ? bySortValues(sorts) : byScore, from + size, collapsedOn);
+        all = all.subList(Math.min(from, all.size()), all.size());
         TotalHits totalHits = fixedTotal != null ? fixedTotal : reported(total, exact, source);
         return new SearchHits(all.toArray(new SearchHit[0]), totalHits, maxScore);
+    }
+
+    /** One page's next hit in a merge of pages. */
+    private record NextHit(int page, List<SearchHit> hits, int at) {
+        SearchHit hit() {
+            return hits.get(at);
+        }
+    }
+
+    /**
+     * The first {@code most} hits of {@code pages} in {@code order}, compared as Lucene's TopDocs.merge
+     * compares them: each page in that order, then only the next hit of each, a tie going to the earlier page.
+     * Only the first hit of a collapse value is taken ({@code collapsedOn}, null without a collapse).
+     */
+    private static List<SearchHit> firstHits(List<Page> pages, Comparator<SearchHit> order, int most, List<String> collapsedOn) {
+        Comparator<NextHit> byHit = Comparator.comparing(NextHit::hit, order).thenComparingInt(NextHit::page);
+        PriorityQueue<NextHit> next = new PriorityQueue<>(pages.size()) {
+            @Override
+            protected boolean lessThan(NextHit a, NextHit b) {
+                return byHit.compare(a, b) < 0;
+            }
+        };
+        for (int i = 0; i < pages.size(); i++) {
+            List<SearchHit> hits = pages.get(i).hits();
+            if (!hits.isEmpty()) {
+                // A hit's sort values can tie where its row's did not: a missing number stands as the largest or the least one.
+                next.add(new NextHit(i, pages.size() == 1 ? hits : hits.stream().sorted(order).toList(), 0));
+            }
+        }
+        Set<Object> shown = new HashSet<>();
+        List<SearchHit> out = new ArrayList<>();
+        while (out.size() < most && next.size() > 0) {
+            NextHit first = next.top();
+            if (collapsedOn == null || shown.add(InfinoQueryPhaseSearcher.collapseValue(first.hit(), collapsedOn.get(first.page())))) {
+                out.add(first.hit());
+                if (out.size() == most) {
+                    break; // the queue compares hits past the page when it moves on
+                }
+            }
+            if (first.at() + 1 < first.hits().size()) {
+                next.updateTop(new NextHit(first.page(), first.hits(), first.at() + 1));
+            } else {
+                next.pop();
+            }
+        }
+        return out;
     }
 
     /**
@@ -4921,50 +5153,67 @@ public final class InfinoSearch {
         return new TotalHits(total, exact ? TotalHits.Relation.EQUAL_TO : TotalHits.Relation.GREATER_THAN_OR_EQUAL_TO);
     }
 
-    /** Hits by their sort values in the plan's order: field and script sorts alike, each in its direction. */
-    @SuppressWarnings({ "unchecked", "rawtypes" })
-    private static Comparator<SearchHit> bySortValues(List<SortSpec> sorts) {
-        List<Boolean> desc = new ArrayList<>();
-        List<Boolean> nullsFirst = new ArrayList<>();
-        List<Boolean> ip = new ArrayList<>();
-        for (SortSpec s : sorts) {
-            desc.add(s.desc());
-            nullsFirst.add(s.nullsFirst());
-            ip.add(s.ip());
-        }
+    /** Orders hits by their sort values, each read by its own index's sort; refuses text against a number, which have no order. */
+    private static Comparator<SearchHit> bySortValues(Map<String, List<SortSpec>> sorts) {
         return (a, b) -> {
             Object[] va = a.getSortValues();
             Object[] vb = b.getSortValues();
-            for (int i = 0; i < Math.min(va.length, vb.length); i++) {
-                if (va[i] == null || vb[i] == null) {
-                    // Missing values where each index's own statement orders them
-                    // (NULLS LAST, or NULLS FIRST under missing: _first): never turned
-                    // by a descending sort.
-                    int nulls = va[i] == null ? (vb[i] == null ? 0 : 1) : -1;
-                    if (i < nullsFirst.size() && nullsFirst.get(i)) {
-                        nulls = -nulls;
-                    }
-                    if (nulls != 0) {
-                        return nulls;
-                    }
-                    continue;
+            List<SortSpec> sa = sorts.get(a.getIndex());
+            List<SortSpec> sb = sorts.get(b.getIndex());
+            for (int i = 0; i < Math.min(sa.size(), Math.min(va.length, vb.length)); i++) {
+                if (va[i] != null && vb[i] != null && va[i] instanceof String != vb[i] instanceof String) {
+                    throw new IllegalArgumentException(
+                        "[infino] sort " + (i + 1) + " reads text in one of [" + a.getIndex() + "] and [" + b.getIndex() + "] and a number in the other; map its field alike in both"
+                    );
                 }
-                int c;
-                if (i < ip.size() && ip.get(i)) {
-                    // Addresses in stock's order, by their 16-byte form, not their text.
-                    c = InfinoIp.encoded(va[i]).compareTo(InfinoIp.encoded(vb[i]));
-                } else if (va[i] instanceof Comparable ca && vb[i].getClass() == va[i].getClass()) {
-                    c = ca.compareTo(vb[i]);
-                } else if (va[i] instanceof Number na && vb[i] instanceof Number nb) {
-                    c = Double.compare(na.doubleValue(), nb.doubleValue());
-                } else {
-                    c = String.valueOf(va[i]).compareTo(String.valueOf(vb[i]));
-                }
+                int c = compareInSort(sa.get(i), va[i], sb.get(i), vb[i]);
                 if (c != 0) {
-                    return i < desc.size() && desc.get(i) ? -c : c;
+                    return c;
                 }
             }
             return 0;
         };
+    }
+
+    /** What an index sorts a string by: an address's 16 bytes, or a text's UTF-8. */
+    private static BytesRef sortBytes(SortSpec sort, Object value) {
+        return sort.ip() ? InfinoIp.encoded(value) : new BytesRef((String) value);
+    }
+
+    /**
+     * Two rows' values for {@code sort}, in its direction, as the engine's
+     * statement orders them. {@code other} is the same sort in the second
+     * row's index, which may map its field differently. Missing values go
+     * where the statement puts them (NULLS LAST, or NULLS FIRST under {@code
+     * missing: _first}), in either direction.
+     */
+    @SuppressWarnings({ "unchecked", "rawtypes" })
+    private static int compareInSort(SortSpec sort, Object a, SortSpec other, Object b) {
+        if (a == null || b == null) {
+            int nulls = a == b ? 0 : a == null ? 1 : -1;
+            return sort.nullsFirst() ? -nulls : nulls;
+        }
+        int c;
+        if (sort.ip() || other.ip()) {
+            // Addresses in stock's order, by their 16-byte form, not their text.
+            c = sortBytes(sort, a).compareTo(sortBytes(other, b));
+        } else if (a instanceof String sa && b instanceof String sb) {
+            // A row id is handed over as its digits.
+            c = sort.name().equals(InfinoSql.ROW_ID) ? Integer.compare(sa.length(), sb.length()) : 0;
+            c = c == 0 ? compareUtf8(sa, sb) : c;
+        } else if (a instanceof Comparable ca && b.getClass() == a.getClass()) {
+            c = ca.compareTo(b);
+        } else {
+            // A whole double is handed over as a whole number, and -0.0 sorts before 0.
+            Number na = sortNumber(a);
+            Number nb = sortNumber(b);
+            c = a instanceof Double || b instanceof Double ? Double.compare(na.doubleValue(), nb.doubleValue()) : compareExactly(na, nb);
+        }
+        return sort.desc() ? -c : c;
+    }
+
+    /** The number a value sorts as beside numbers: true is 1 and false is 0, as stock sorts a boolean. */
+    private static Number sortNumber(Object value) {
+        return value instanceof Boolean b ? (Number) (b ? 1 : 0) : (Number) value;
     }
 }

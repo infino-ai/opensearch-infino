@@ -32,7 +32,7 @@ public class InfinoExactAggregationTests extends OpenSearchTestCase {
     public void testARecordIsHeldUntilItsSearchForgetsIt() {
         String request = "exact-" + randomAlphaOfLength(8);
         InfinoExactAggregation part = new InfinoExactAggregation("distinct", null, request, List.of());
-        InfinoExactAggregation.record(request, new SearchSourceBuilder(), 0L, Map.of());
+        InfinoExactAggregation.record(request, null, new SearchSourceBuilder(), 0L, Map.of());
         // Held: the record is read, and its search names no such aggregation.
         IllegalStateException held = expectThrows(IllegalStateException.class, () -> part.reduce(List.of(part), finalReduce()));
         assertTrue(held.getMessage(), held.getMessage().contains("names no aggregation [distinct]"));

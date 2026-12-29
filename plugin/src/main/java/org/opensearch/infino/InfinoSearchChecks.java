@@ -46,12 +46,15 @@ import org.opensearch.search.rescore.RescorerBuilder;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * The checks a shard makes of a search as written, made for the indices the
@@ -85,7 +88,7 @@ final class InfinoSearchChecks {
             if (source.aggregations() != null) {
                 checkIncludeExclude(source.aggregations().getAggregatorFactories(), settings, properties);
             }
-            checkTokenCountDocValues(source, properties);
+            checkTokenCountDocValues(source, index.mapping());
             checkRangeFetchFields(source, index.mapping());
             if (source.storedFields() != null) {
                 checkNoStoredFields(source);
@@ -267,11 +270,11 @@ final class InfinoSearchChecks {
      * stock has no field data to read its counts from. Stock keeps a token count as an
      * {@code integer} field, so its message names that type.
      */
-    static void checkTokenCountDocValues(SearchSourceBuilder source, Map<String, Object> properties) {
+    static void checkTokenCountDocValues(SearchSourceBuilder source, MappingMetadata mapping) {
         if (source.docValueFields() == null || source.docValueFields().isEmpty()) {
             return;
         }
-        for (Map.Entry<String, Boolean> e : InfinoTokenCounts.fields(properties).entrySet()) {
+        for (Map.Entry<String, Boolean> e : InfinoTokenCounts.fields(mapping).entrySet()) {
             if (!e.getValue() && source.docValueFields().stream().anyMatch(f -> Regex.simpleMatch(f.field, e.getKey()))) {
                 throw new IllegalArgumentException(
                     "Can't load fielddata on [" + e.getKey() + "] because fielddata is unsupported on fields of type [integer]. Use doc values instead."
@@ -445,58 +448,86 @@ final class InfinoSearchChecks {
         "date_range"
     );
 
-    /**
-     * Why a shard of an index mapped as {@code properties} fails to build the
-     * aggregations of {@code source}, with stock's message, or null when it
-     * builds them: one of them, at any depth, reads a text field without
-     * {@code fielddata: true}, or reads a keyword or ip field where it reads
-     * numbers (an avg, a percentiles, a histogram). Stock fails each shard of
-     * such an index, and over several indices answers from the others and
-     * reports the failed shards; the proxy-mode search fails such an index
-     * the same way ({@link InfinoSearch#search}).
-     */
-    static String unaggregatable(SearchSourceBuilder source, Map<String, Object> properties) {
-        if (source == null || source.aggregations() == null) {
-            return null;
+    /** A field that an aggregation of the type {@code by} reads. */
+    record FieldRead(String field, String by) {}
+
+    /** The fields the aggregations of {@code source} read, at any depth, each once in the order they name them. */
+    static Set<FieldRead> fieldReads(SearchSourceBuilder source) {
+        Set<FieldRead> reads = new LinkedHashSet<>();
+        if (source != null && source.aggregations() != null) {
+            addFieldReads(source.aggregations().getAggregatorFactories(), reads);
         }
-        return unaggregatable(source.aggregations().getAggregatorFactories(), properties);
+        return reads;
     }
 
-    private static String unaggregatable(Collection<AggregationBuilder> aggregations, Map<String, Object> properties) {
+    private static void addFieldReads(Collection<AggregationBuilder> aggregations, Set<FieldRead> reads) {
         for (AggregationBuilder agg : aggregations) {
-            List<String> names = new ArrayList<>();
             if (agg instanceof ValuesSourceAggregationBuilder<?> v && v.field() != null) {
-                names.add(v.field());
+                reads.add(new FieldRead(v.field(), agg.getType()));
             } else if (agg instanceof CompositeAggregationBuilder c) {
                 for (CompositeValuesSourceBuilder<?> s : c.sources()) {
                     if (s.field() != null) {
-                        names.add(s.field());
+                        reads.add(new FieldRead(s.field(), agg.getType()));
                     }
                 }
             }
-            for (String name : names) {
-                Map<String, Object> field = field(properties, name);
-                if (field == null) {
-                    continue;
-                }
-                String type = String.valueOf(field.get("type"));
-                // Stock names the field the shard reads: an alias's target.
-                Map<String, Object> named = lookup(properties, name);
-                String path = named != null && "alias".equals(named.get("type")) && named.get("path") instanceof String p ? p : name;
-                if (TEXT_TYPES.contains(type) && Boolean.parseBoolean(String.valueOf(field.get("fielddata"))) == false) {
-                    return "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, "
-                        + "so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on ["
-                        + path
-                        + "] in order to load field data by uninverting the inverted index. Note that this can use significant memory.";
-                }
-                if (NOT_NUMERIC_TYPES.contains(type) && NUMERIC_AGGREGATIONS.contains(agg.getType())) {
-                    return "Field [" + path + "] of type [" + type + "] is not supported for aggregation [" + agg.getType() + "]";
+            addFieldReads(agg.getSubAggregations(), reads);
+        }
+    }
+
+    /**
+     * Why a shard of an index mapped as {@code mapping} fails to build the
+     * aggregations that read {@code reads}, with stock's message, or null when
+     * it builds them: one of them reads a text field without
+     * {@code fielddata: true}, or reads a keyword or ip field where it reads
+     * numbers (an avg, a percentiles, a histogram).
+     */
+    static String unaggregatable(Set<FieldRead> reads, MappingMetadata mapping) {
+        Map<FieldRead, Optional<String>> answered = mapping == null ? new HashMap<>() : UNAGGREGATABLE.get(mapping);
+        for (FieldRead read : reads) {
+            Optional<String> why = answered.get(read);
+            if (why == null) {
+                why = Optional.ofNullable(refusal(read, properties(mapping)));
+                if (answered.size() < MAX_ANSWERED_READS) {
+                    answered.put(read, why);
                 }
             }
-            String under = unaggregatable(agg.getSubAggregations(), properties);
-            if (under != null) {
-                return under;
+            if (why.isPresent()) {
+                return why.get();
             }
+        }
+        return null;
+    }
+
+    /** How many reads each mapping keeps {@link #unaggregatable} answers for: a request may name any field, mapped or not. */
+    private static final int MAX_ANSWERED_READS = 1_000;
+
+    /** Why each mapping refuses a read, empty where it does not: a search over many indices asks the same of each on every request. */
+    private static final InfinoPerMapping<Map<FieldRead, Optional<String>>> UNAGGREGATABLE = new InfinoPerMapping<>(
+        mapping -> new ConcurrentHashMap<>()
+    );
+
+    /** {@link #unaggregatable} of one read, by the mapping's {@code properties}. */
+    private static String refusal(FieldRead read, Map<String, Object> properties) {
+        Map<String, Object> field = lookup(properties, read.field());
+        // Stock names the field the shard reads: an alias's target.
+        String path = read.field();
+        if (field != null && "alias".equals(field.get("type")) && field.get("path") instanceof String target) {
+            path = target;
+            field = lookup(properties, target);
+        }
+        if (field == null) {
+            return null;
+        }
+        String type = String.valueOf(field.get("type"));
+        if (TEXT_TYPES.contains(type) && Boolean.parseBoolean(String.valueOf(field.get("fielddata"))) == false) {
+            return "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, "
+                + "so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on ["
+                + path
+                + "] in order to load field data by uninverting the inverted index. Note that this can use significant memory.";
+        }
+        if (NOT_NUMERIC_TYPES.contains(type) && NUMERIC_AGGREGATIONS.contains(read.by())) {
+            return "Field [" + path + "] of type [" + type + "] is not supported for aggregation [" + read.by() + "]";
         }
         return null;
     }

@@ -7,6 +7,7 @@ package org.opensearch.infino;
 import org.opensearch.infino.InfinoNative.Column;
 import org.opensearch.infino.InfinoScriptTranslator.SqlType;
 import org.opensearch.common.Rounding;
+import org.opensearch.common.unit.TimeValue;
 import org.opensearch.search.aggregations.bucket.composite.CompositeAggregationBuilder;
 import org.opensearch.search.aggregations.bucket.composite.CompositeValuesSourceBuilder;
 import org.opensearch.search.aggregations.bucket.composite.DateHistogramValuesSourceBuilder;
@@ -16,9 +17,12 @@ import org.opensearch.test.OpenSearchTestCase;
 
 import java.time.Instant;
 import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.time.zone.ZoneOffsetTransition;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 public class InfinoDateKeyTests extends OpenSearchTestCase {
 
@@ -27,58 +31,52 @@ public class InfinoDateKeyTests extends OpenSearchTestCase {
     private static final long DAY = 24 * HOUR;
     /** More runs of one key than the hours around one change hold, whatever the offset. */
     private static final int MOST_RUNS_PER_CHANGE = 10;
-    /** The source as UTC milliseconds, floored, which both branches read. */
+    /** The source in UTC milliseconds, floored. */
     private static final String MILLIS = "arrow_cast(date_trunc('millisecond', (ts)), 'Timestamp(Millisecond, Some(\"UTC\"))')";
     private static final String KOLKATA = "'Timestamp(Millisecond, Some(\"Asia/Kolkata\"))'";
     /** The source read as UTC, which a zoned key does before it reads it in the zone. */
     private static final String AS_UTC = "arrow_cast((ts), 'Timestamp(Millisecond, Some(\"UTC\"))')";
 
-    /**
-     * date_bin takes only the dates an i64 of nanoseconds holds; the rest,
-     * less an interval at each end, are floored in epoch milliseconds.
-     */
-    public void testDateBinOnlyWhereNanosecondsHoldTheDate() {
-        String key = InfinoAggregationProcessor.Grouped.utcBin("(ts)", HOUR, 0);
-        long lo = Long.MIN_VALUE / 1_000_000L + HOUR;
-        long hi = Long.MAX_VALUE / 1_000_000L - HOUR;
-        String epoch = "arrow_cast(" + MILLIS + ", 'Int64')";
+    /** A UTC bucket's start is a floor of the date's epoch milliseconds, an offset moving the date before and the start after. */
+    public void testAUtcKeyFloorsEpochMilliseconds() {
+        String utc = "'Timestamp(Millisecond, Some(\"UTC\"))'";
+        String epoch = "arrow_cast(d, 'Int64')";
         assertEquals(
-            "CASE WHEN " + epoch + " BETWEEN " + lo + " AND " + hi
-                + " THEN date_bin(INTERVAL '3600000 milliseconds', " + MILLIS + ")"
-                + " ELSE arrow_cast((" + epoch + " - (0)) - (((" + epoch + " - (0)) % 3600000) + 3600000) % 3600000 + (0),"
-                + " 'Timestamp(Millisecond, Some(\"UTC\"))') END",
-            key
+            "arrow_cast(" + epoch + " - ((" + epoch + " % 3600000) + 3600000) % 3600000, " + utc + ")",
+            InfinoAggregationProcessor.Grouped.utcBin("d", HOUR, 0)
+        );
+        String shifted = "(" + epoch + " - (-21600000))";
+        assertEquals(
+            "arrow_cast(" + shifted + " - ((" + shifted + " % 86400000) + 86400000) % 86400000 + (-21600000), " + utc + ")",
+            InfinoAggregationProcessor.Grouped.utcBin("d", 24 * HOUR, -6 * HOUR)
         );
     }
 
-    /**
-     * A column in micro- or nanoseconds is read as milliseconds before its
-     * epoch is taken or binned: its own Int64 would be taken for milliseconds
-     * and land in the wrong bucket.
-     */
-    public void testTheSourceIsReadInMillisecondsWhateverItsUnit() {
-        String key = InfinoAggregationProcessor.Grouped.utcBin("(ts)", HOUR, 0);
-        assertFalse(key, key.contains("arrow_cast((ts), 'Int64')"));
-        assertFalse(key, key.contains("milliseconds', (ts)"));
-        assertTrue(key, key.contains("arrow_cast(" + MILLIS + ", 'Int64')"));
-    }
-
-    /** An offset moves the origin of both branches, and narrows date_bin's range by its size. */
-    public void testAnOffsetShiftsBothBranches() {
-        long offset = -6 * HOUR;
-        String key = InfinoAggregationProcessor.Grouped.utcBin("(ts)", 24 * HOUR, offset);
-        assertTrue(key, key.contains("date_bin(INTERVAL '86400000 milliseconds', " + MILLIS + ", TIMESTAMP '1970-01-01T00:00:00Z' + INTERVAL '-21600000 milliseconds')"));
-        assertTrue(key, key.contains("BETWEEN " + (Long.MIN_VALUE / 1_000_000L + 30 * HOUR) + " AND "));
-        assertTrue(key, key.contains("(arrow_cast(" + MILLIS + ", 'Int64') - (-21600000))"));
-        assertTrue(key, key.contains(" + (-21600000), 'Timestamp"));
-    }
-
-    /** An interval too long for any date_bin range is floored in milliseconds alone. */
-    public void testAnIntervalPastTheRangeIsFlooredAlone() {
-        long ms = Long.MAX_VALUE / 1_000_000L + 1;
-        String key = InfinoAggregationProcessor.Grouped.utcBin("(ts)", ms, 0);
-        assertFalse(key, key.contains("date_bin"));
-        assertTrue(key, key.startsWith("arrow_cast((arrow_cast(" + MILLIS + ", 'Int64') - (0))"));
+    /** The engine gives stock's bucket for any date: before 1970, on an edge, with a part of a millisecond, past what nanoseconds hold, or none. */
+    public void testAUtcKeyIsStocksForAnyDate() {
+        long[] intervals = { 1, 7, 60_000, HOUR, DAY, 7 * DAY };
+        long[] offsets = { 0, 1, -6 * HOUR, 90_000 };
+        List<Long> dates = new ArrayList<>(List.of(0L, -1L, 1L, HOUR, -HOUR, HOUR - 1, -HOUR - 1, -62_135_596_800_000L, 253_402_300_799_999L));
+        for (int i = 0; i < 50; i++) {
+            dates.add(randomLongBetween(-62_135_596_800_000L, 253_402_300_799_999L));
+        }
+        String rows = dates.stream().map(d -> "(" + d + ")").collect(Collectors.joining(", "));
+        for (long ms : intervals) {
+            for (long offset : offsets) {
+                Rounding.Prepared stock = Rounding.builder(TimeValue.timeValueMillis(ms)).offset(offset).build().prepareForUnknown();
+                String date = MILLIS.replace("(ts)", "arrow_cast(d, 'Timestamp(Millisecond, Some(\"UTC\"))')");
+                String key = "arrow_cast(" + InfinoAggregationProcessor.Grouped.utcBin(date, ms, offset) + ", 'Int64')";
+                for (Map<String, Object> row : InfinoNative.sqlRows("SELECT d, " + key + " AS k FROM (VALUES " + rows + ", (NULL)) AS t(d)")) {
+                    Object d = row.get("d");
+                    assertEquals(d + " by " + ms + " from " + offset, d == null ? null : (Object) stock.round(((Number) d).longValue()), row.get("k") == null ? null : ((Number) row.get("k")).longValue());
+                }
+            }
+        }
+        // A part of a millisecond before 1970 stays in the bucket before it.
+        InfinoAggregationProcessor.Source finer = new InfinoAggregationProcessor.Source("d", SqlType.DATE, "[d]", null);
+        String key = InfinoAggregationProcessor.Grouped.dateExpr("h", finer, ZoneOffset.UTC, null, DateHistogramInterval.HOUR, 0).keyExpr();
+        List<Map<String, Object>> cut = InfinoNative.sqlRows("SELECT arrow_cast(" + key + ", 'Int64') AS k FROM (SELECT arrow_cast('1969-12-31T23:59:59.999500', 'Timestamp(Microsecond, None)') AS d)");
+        assertEquals(-HOUR, ((Number) cut.get(0).get("k")).longValue());
     }
 
     /**
@@ -155,13 +153,13 @@ public class InfinoDateKeyTests extends OpenSearchTestCase {
         assertEquals(List.of(new InfinoAggregationProcessor.Grouped.Steady(lastChange, null, plusFiveThirty)), InfinoAggregationProcessor.Grouped.steady(tz, null, null));
 
         String epoch = "arrow_cast(" + MILLIS + ", 'Int64')";
-        String floor = "arrow_cast(" + InfinoAggregationProcessor.Grouped.utcBin("(ts)", 2 * HOUR, -plusFiveThirty) + ", " + KOLKATA + ")";
+        String floor = "arrow_cast(" + InfinoAggregationProcessor.Grouped.utcBin(MILLIS, 2 * HOUR, -plusFiveThirty) + ", " + KOLKATA + ")";
         String zoned = InfinoAggregationProcessor.Grouped.zonedBin("arrow_cast(" + AS_UTC + ", " + KOLKATA + ")", KOLKATA, 2 * HOUR, 0);
         String fixed = InfinoAggregationProcessor.Grouped.dateExpr("h", ts, tz, new DateHistogramInterval("2h"), null, 0).keyExpr();
         assertEquals("CASE WHEN " + epoch + " >= " + (lastChange + 2 * HOUR + 24 * HOUR) + " THEN " + floor + " ELSE " + zoned + " END", fixed);
 
         String hour = InfinoAggregationProcessor.Grouped.dateExpr("h", ts, tz, null, DateHistogramInterval.HOUR, 0).keyExpr();
-        String hourFloor = "arrow_cast(" + InfinoAggregationProcessor.Grouped.utcBin("(ts)", HOUR, -plusFiveThirty) + ", " + KOLKATA + ")";
+        String hourFloor = "arrow_cast(" + InfinoAggregationProcessor.Grouped.utcBin(MILLIS, HOUR, -plusFiveThirty) + ", " + KOLKATA + ")";
         assertEquals(
             "CASE WHEN " + epoch + " >= " + (lastChange + HOUR + 24 * HOUR) + " THEN " + hourFloor + " ELSE date_trunc('hour', arrow_cast(" + AS_UTC + ", " + KOLKATA + ")) END",
             hour
@@ -352,7 +350,7 @@ public class InfinoDateKeyTests extends OpenSearchTestCase {
         InfinoAggregationProcessor.Source ts = new InfinoAggregationProcessor.Source("ts", SqlType.DATE, "[ts]", null);
         String zone = "'Timestamp(Millisecond, Some(\"-03:00\"))'";
         String key = InfinoAggregationProcessor.Grouped.dateExpr("h", ts, ZoneId.of("-03:00"), null, DateHistogramInterval.DAY, 0).keyExpr();
-        assertEquals("arrow_cast(" + InfinoAggregationProcessor.Grouped.utcBin("(ts)", 24 * HOUR, 3 * HOUR) + ", " + zone + ")", key);
+        assertEquals("arrow_cast(" + InfinoAggregationProcessor.Grouped.utcBin(MILLIS, 24 * HOUR, 3 * HOUR) + ", " + zone + ")", key);
         assertFalse(key, key.contains("to_local_time"));
         assertFalse(key, key.contains("date_trunc('day'"));
     }

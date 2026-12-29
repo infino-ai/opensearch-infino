@@ -70,27 +70,27 @@ public class InfinoIndexFieldTests extends OpenSearchTestCase {
     }
 
     public void testATermOnTheFieldMatchesEveryRowOrNone() {
-        assertEquals("1=1", where(QueryBuilders.termQuery("_index", INDEX)));
+        assertEquals("TRUE", where(QueryBuilders.termQuery("_index", INDEX)));
         assertEquals("1=0", where(QueryBuilders.termQuery("_index", "logs_1")));
-        assertEquals("1=1", where(QueryBuilders.termQuery("_index", "LOGS_0").caseInsensitive(true)));
+        assertEquals("TRUE", where(QueryBuilders.termQuery("_index", "LOGS_0").caseInsensitive(true)));
         assertEquals("1=0", where(QueryBuilders.termQuery("_index", "LOGS_0")));
-        assertEquals("1=1", where(QueryBuilders.termsQuery("_index", "logs_1", INDEX)));
+        assertEquals("TRUE", where(QueryBuilders.termsQuery("_index", "logs_1", INDEX)));
         assertEquals("1=0", where(QueryBuilders.termsQuery("_index", "logs_1", "logs_2")));
-        assertEquals("1=1", where(QueryBuilders.prefixQuery("_index", "logs")));
-        assertEquals("1=1", where(QueryBuilders.wildcardQuery("_index", "l*_0")));
+        assertEquals("TRUE", where(QueryBuilders.prefixQuery("_index", "logs")));
+        assertEquals("TRUE", where(QueryBuilders.wildcardQuery("_index", "l*_0")));
         assertEquals("1=0", where(QueryBuilders.wildcardQuery("_index", "metrics*")));
-        assertEquals("1=1", where(QueryBuilders.matchQuery("_index", INDEX)));
-        assertEquals("1=1", where(QueryBuilders.matchPhraseQuery("_index", INDEX)));
-        assertEquals("(1=1 AND \"service\" = 'payments')", where(QueryBuilders.queryStringQuery("_index:logs_0 AND service:payments")));
+        assertEquals("TRUE", where(QueryBuilders.matchQuery("_index", INDEX)));
+        assertEquals("TRUE", where(QueryBuilders.matchPhraseQuery("_index", INDEX)));
+        assertEquals("(TRUE AND \"service\" = 'payments')", where(QueryBuilders.queryStringQuery("_index:logs_0 AND service:payments")));
         assertEquals("1=0", where(QueryBuilders.queryStringQuery("_index:metrics*")));
         // Beside other clauses, and negated.
         assertEquals(
-            "(1=1 AND \"service\" = 'payments')",
+            "(TRUE AND \"service\" = 'payments')",
             where(QueryBuilders.boolQuery().filter(QueryBuilders.termQuery("_index", INDEX)).filter(QueryBuilders.termQuery("service", "payments")))
         );
-        assertEquals("(NOT COALESCE((1=1), FALSE))", where(QueryBuilders.boolQuery().mustNot(QueryBuilders.termQuery("_index", INDEX))));
+        assertEquals("(NOT COALESCE((TRUE), FALSE))", where(QueryBuilders.boolQuery().mustNot(QueryBuilders.termQuery("_index", INDEX))));
         // A filters bucket or an aggregation's filter reads it the same way.
-        assertEquals("1=1", InfinoQueryTranslator.predicate(QueryBuilders.termQuery("_index", INDEX), columns(), TABLE, NOW));
+        assertEquals("TRUE", InfinoQueryTranslator.predicate(QueryBuilders.termQuery("_index", INDEX), columns(), TABLE, NOW));
     }
 
     public void testAnyOtherQueryOnTheFieldIsRefused() {
@@ -112,13 +112,13 @@ public class InfinoIndexFieldTests extends OpenSearchTestCase {
      * pattern; on the others, as before. It used to be refused there.
      */
     public void testAWildcardOverFieldsHoldingTheFieldMatchesTheIndexName() {
-        assertEquals("1=1", where(QueryBuilders.queryStringQuery("logs*").defaultField("_index")));
+        assertEquals("TRUE", where(QueryBuilders.queryStringQuery("logs*").defaultField("_index")));
         assertEquals("1=0", where(QueryBuilders.queryStringQuery("metrics*").defaultField("_index")));
         assertEquals(
             "(1=0 OR regexp_like(lower(\"msg\"), '(?:^|[^0-9a-z_.''\\x{2019}:]|(?:^|[^a-z\\x{80}-\\x{10FFFF}])[.''\\x{2019}:])\\bsl'))",
             where(QueryBuilders.queryStringQuery("sl*").field("msg").field("_index")));
         assertEquals(
-            "(1=1 OR regexp_like(lower(\"msg\"), '(?:^|[^0-9a-z_.''\\x{2019}:]|(?:^|[^a-z\\x{80}-\\x{10FFFF}])[.''\\x{2019}:])\\blogs_'))",
+            "(TRUE OR regexp_like(lower(\"msg\"), '(?:^|[^0-9a-z_.''\\x{2019}:]|(?:^|[^a-z\\x{80}-\\x{10FFFF}])[.''\\x{2019}:])\\blogs_'))",
             where(QueryBuilders.queryStringQuery("logs_*").field("msg").field("_index")));
         String onKeyword = where(QueryBuilders.queryStringQuery("sl*").field("service").field("_index"));
         assertTrue(onKeyword, onKeyword.startsWith("(1=0 OR "));
@@ -133,13 +133,13 @@ public class InfinoIndexFieldTests extends OpenSearchTestCase {
      * query, which ranks the hits.
      */
     public void testAQueryStringOfSeveralWordsMatchesTheIndexName() {
-        assertEquals("((1=1 OR 1=0))", where(QueryBuilders.queryStringQuery("logs_0 OR logs_1").defaultField("_index")));
-        assertEquals("(1=1 AND 1=0)", where(QueryBuilders.queryStringQuery("logs_0 AND logs_1").defaultField("_index")));
+        assertEquals("((TRUE OR 1=0))", where(QueryBuilders.queryStringQuery("logs_0 OR logs_1").defaultField("_index")));
+        assertEquals("(TRUE AND 1=0)", where(QueryBuilders.queryStringQuery("logs_0 AND logs_1").defaultField("_index")));
         assertEquals("1=0", where(QueryBuilders.queryStringQuery("logs_1 OR logs_2").defaultField("_index")));
         String either = where(QueryBuilders.queryStringQuery("logs_0 OR slow").field("msg").field("_index"));
-        assertTrue(either, either.startsWith("(((1=1 OR "));
+        assertTrue(either, either.startsWith("(((TRUE OR "));
         String both = where(QueryBuilders.queryStringQuery("+logs_0 +slow").field("msg").field("_index"));
-        assertTrue(both, both.startsWith("((1=1 OR "));
+        assertTrue(both, both.startsWith("((TRUE OR "));
         assertTrue(both, both.contains(" AND "));
         InfinoQueryTranslator.Translation ranked = InfinoQueryTranslator.translate(
             QueryBuilders.queryStringQuery("slow OR timeout").field("msg").field("_index"),
@@ -173,7 +173,7 @@ public class InfinoIndexFieldTests extends OpenSearchTestCase {
         assertEquals(without.scoring(), withIndex.scoring());
         // The index's name matches every row.
         String named = where(QueryBuilders.multiMatchQuery(INDEX, "msg", "_index"));
-        assertTrue(named, named.startsWith("(1=1 OR "));
+        assertTrue(named, named.startsWith("(TRUE OR "));
     }
 
     /** {@code doc.containsKey('_index')} is true, as every document has the field in stock's doc map. */
@@ -202,7 +202,7 @@ public class InfinoIndexFieldTests extends OpenSearchTestCase {
             e.getMessage()
         );
         // Exists needs no name: every document has the field.
-        assertEquals("1=1", InfinoQueryTranslator.translate(QueryBuilders.existsQuery("_index"), columns(), "os_gone", NOW).where());
+        assertEquals("TRUE", InfinoQueryTranslator.translate(QueryBuilders.existsQuery("_index"), columns(), "os_gone", NOW).where());
     }
 
     public void testAnAggregationReadsTheIndexName() {

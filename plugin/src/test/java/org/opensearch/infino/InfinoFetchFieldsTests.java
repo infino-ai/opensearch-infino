@@ -34,7 +34,7 @@ import java.util.function.UnaryOperator;
 public class InfinoFetchFieldsTests extends OpenSearchTestCase {
 
     /** A token_count field at the root, one under an object, a multi-field, one without doc values, and one under a nested object. */
-    private static final Map<String, Object> PROPERTIES = Map.of(
+    private static final MappingMetadata MAPPING = new MappingMetadata("_doc", Map.of("properties", Map.of(
         "count",
         Map.of("type", "token_count", "analyzer", "standard"),
         "count_without_dv",
@@ -47,7 +47,7 @@ public class InfinoFetchFieldsTests extends OpenSearchTestCase {
         Map.of("type", "nested", "properties", Map.of("words", Map.of("type", "token_count", "analyzer", "standard"))),
         "name",
         Map.of("type", "keyword")
-    );
+    )));
 
     private static FieldAndFormat field(String name) {
         return new FieldAndFormat(name, null);
@@ -59,7 +59,7 @@ public class InfinoFetchFieldsTests extends OpenSearchTestCase {
         expected.put("count_without_dv", false);
         expected.put("title.length", true);
         expected.put("meta.words", true);
-        assertEquals(expected, new LinkedHashMap<>(InfinoTokenCounts.fields(PROPERTIES)));
+        assertEquals(expected, new LinkedHashMap<>(InfinoTokenCounts.fields(MAPPING)));
     }
 
     public void testRequestedFieldsMatchByPatternAndTakeTheFieldsFormat() {
@@ -91,14 +91,14 @@ public class InfinoFetchFieldsTests extends OpenSearchTestCase {
     public void testDocValueFieldsOnATokenCountWithoutDocValuesIsRefused() {
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
-            () -> InfinoSearchChecks.checkTokenCountDocValues(new SearchSourceBuilder().docValueField("count_*"), PROPERTIES)
+            () -> InfinoSearchChecks.checkTokenCountDocValues(new SearchSourceBuilder().docValueField("count_*"), MAPPING)
         );
         assertEquals(
             "Can't load fielddata on [count_without_dv] because fielddata is unsupported on fields of type [integer]. Use doc values instead.",
             e.getMessage()
         );
-        InfinoSearchChecks.checkTokenCountDocValues(new SearchSourceBuilder().docValueField("count"), PROPERTIES);
-        InfinoSearchChecks.checkTokenCountDocValues(new SearchSourceBuilder().fetchField("count_without_dv"), PROPERTIES);
+        InfinoSearchChecks.checkTokenCountDocValues(new SearchSourceBuilder().docValueField("count"), MAPPING);
+        InfinoSearchChecks.checkTokenCountDocValues(new SearchSourceBuilder().fetchField("count_without_dv"), MAPPING);
     }
 
     /** A long_range, a date_range under an object, an ip_range, and a keyword. */
@@ -548,6 +548,7 @@ public class InfinoFetchFieldsTests extends OpenSearchTestCase {
             InfinoSearch.CopyTargets.of(A_TO_TARGET, Map.of(), List.of(field("a"), field("target")), List.of(), KEYWORDS),
             List.of(row),
             1,
+            null,
             null
         );
         return top.getHits().getAt(0);

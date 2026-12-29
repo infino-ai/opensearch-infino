@@ -98,7 +98,7 @@ public class InfinoWalkedGroupsTests extends OpenSearchTestCase {
         assertEquals(Double.valueOf(0.5), InfinoAggregationProcessor.jsonNumber(0.5));
         assertEquals(Integer.valueOf(3), InfinoAggregationProcessor.jsonNumber(3.0));
         assertEquals(Long.valueOf(1386004309000L), InfinoAggregationProcessor.jsonNumber(1386004309000.0));
-        assertEquals(Integer.valueOf(0), InfinoAggregationProcessor.jsonNumber(-0.0));
+        assertEquals(Double.valueOf(-0.0), InfinoAggregationProcessor.jsonNumber(-0.0));
         assertNull(InfinoAggregationProcessor.jsonNumber(1e19));
         assertEquals(Integer.valueOf(7), InfinoAggregationProcessor.jsonInteger(7));
         assertEquals(Long.valueOf(1L << 40), InfinoAggregationProcessor.jsonInteger(1L << 40));
