@@ -1338,6 +1338,68 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
         assertEquals(USERS, c.getValue());
     }
 
+    /** Percentiles over several indices read only those holding a document the query keeps, and answer as over them all. */
+    public void testAnIndexTheQueryKeepsNoDocumentOfIsNotRead() {
+        List<Index> all = List.of(WITH, WITHOUT, LATENCY_INT).stream().map(t -> new Index(t, "_na_")).toList();
+        for (Map.Entry<Integer, Integer> kept : Map.of(0, 2, ROWS, 1, 2 * ROWS, 0).entrySet()) {
+            SearchSourceBuilder source = new SearchSourceBuilder().size(0)
+                .query(QueryBuilders.rangeQuery("latency").gte(kept.getKey()))
+                .aggregation(AggregationBuilders.percentiles("p").field("latency").percentiles(100));
+            InfinoSearch.Searched[] searched = new InfinoSearch.Searched[1];
+            List<String> statements = statementsOf(() -> searched[0] = searchTables(all, source));
+            String digest = statements.stream().filter(sql -> sql.contains("UNION ALL")).findFirst().orElse("");
+            assertEquals(statements.toString(), kept.getValue() > 1, !digest.isEmpty());
+            assertFalse(digest, digest.contains(WITHOUT));
+            double most = searched[0].response().getAggregations().<InternalTDigestPercentiles>get("p").percentile(100);
+            assertEquals(kept.getValue() == 0 ? Double.NaN : ROWS, most, 0);
+        }
+    }
+
+    /** Terms under terms are ranked without a window statement, equal counts by the key's own order: an address by its bytes, not its text. */
+    public void testTermsUnderTermsAreRankedWithoutAWindow() {
+        Index index = new Index("over_several_nested_terms", "_na_");
+        String mapping = "{\"properties\":{\"s\":{\"type\":\"ip\"},\"d\":{\"type\":\"ip\"},\"k\":{\"type\":\"keyword\"},\"l\":{\"type\":\"long\"},\"n\":{\"type\":\"long\"}}}";
+        // Under each source: 9 twice; 2 and 10 once each, which tie, and sort the other way as text.
+        List<String> rows = new ArrayList<>();
+        for (int s = 1; s <= 3; s++) {
+            for (int v : new int[] { 10, 9, 2, 9 }) {
+                rows.add("{\"s\":\"10.0.0." + s + "\",\"d\":\"10.0.0." + v + "\",\"k\":\"" + v + "\",\"l\":" + v + ",\"n\":" + v + "}");
+            }
+            rows.add("{\"s\":\"10.0.0." + s + "\",\"n\":1}");
+        }
+        Map<String, List<String>> expected = Map.of(
+            "d", List.of("10.0.0.9 2", "10.0.0.2 1"),
+            "k", List.of("9 2", "10 1"),
+            "l", List.of("9 2", "2 1")
+        );
+        try {
+            InfinoNative.dropTable(index.getName());
+            InfinoNative.ensureTable(index.getName(), mapping);
+            index(index.getName(), rows);
+            expected.forEach((field, buckets) -> {
+                // The sum beside the inner level keeps the two levels from being read as one.
+                SearchSourceBuilder source = new SearchSourceBuilder().size(0).aggregation(
+                    AggregationBuilders.terms("s").field("s").subAggregation(AggregationBuilders.sum("n").field("n")).subAggregation(AggregationBuilders.terms("in").field(field).size(2))
+                );
+                InfinoSearch.Searched[] searched = new InfinoSearch.Searched[1];
+                List<List<String>> statements = new ArrayList<>();
+                // No room to keep rows, so statements answer.
+                withBreaker(new CountingBreaker(0), () -> statements.add(statementsOf(() -> searched[0] = searchTables(List.of(index), source))));
+                assertTrue(statements.toString(), statements.get(0).stream().noneMatch(sql -> sql.contains("ROW_NUMBER()")));
+                Terms sources = searched[0].response().getAggregations().get("s");
+                assertEquals(List.of("10.0.0.1", "10.0.0.2", "10.0.0.3"), sources.getBuckets().stream().map(b -> b.getKeyAsString()).toList());
+                for (Terms.Bucket under : sources.getBuckets()) {
+                    Terms in = under.getAggregations().get("in");
+                    assertEquals(field, buckets, in.getBuckets().stream().map(b -> b.getKeyAsString() + " " + b.getDocCount()).toList());
+                    assertEquals(field, 1, in.getSumOfOtherDocCounts());
+                    assertEquals(31, under.getAggregations().<Sum>get("n").getValue(), 0);
+                }
+            });
+        } finally {
+            InfinoNative.dropTable(index.getName());
+        }
+    }
+
     /** Longs that round to one double are different parents: each bucket has only its own rows' buckets under it, at every depth. */
     public void testNestedLevelsKeepLongsPastDoublePrecisionApart() {
         for (long near : new long[] { 1L << 53, -(1L << 53) - 4, 1L << 62, Long.MAX_VALUE - 3, Long.MIN_VALUE }) {
@@ -1435,6 +1497,9 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
             for (Aggregations level : List.of(answer, answer.<Filter>get("f").getAggregations())) {
                 assertEquals(List.of("k0 1", "k4 1", "k1 0", "k5 0"), level.<Terms>get("k").getBuckets().stream().map(term -> term.getKeyAsString() + " " + term.getDocCount()).toList());
             }
+            // An index none of whose documents the query keeps lists its terms as well.
+            Terms ofOne = search.apply(new SearchSourceBuilder().size(0).query(QueryBuilders.termQuery("g", "x")).aggregation(keys)).get("k");
+            assertEquals(List.of("k0 1", "k5 1", "k1 0", "k4 0"), ofOne.getBuckets().stream().map(term -> term.getKeyAsString() + " " + term.getDocCount()).toList());
         } finally {
             rows.keySet().forEach(index -> InfinoNative.dropTable(index.getName()));
         }

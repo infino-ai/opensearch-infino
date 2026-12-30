@@ -862,9 +862,9 @@ public class InfinoAggregationProcessor {
         this.shardIndices = shardIndices;
         shardColumns = columnsRead(builders, cols, plan.nowMillis());
         shardBranches = unionBranches(shardPlans, shardIndices, shardColumns);
-        String from = unionOf(shardBranches);
-        shardsFrom = from;
         shardRows = rows == null || rows.size() != shardPlans.size() ? null : List.copyOf(rows);
+        String from = unionOf(holdingRows(shardBranches, shardRows));
+        shardsFrom = from;
         keptRows = null;
         searched = new InfinoRowReads(builders);
         shardKeptRows = kept;
@@ -888,6 +888,24 @@ public class InfinoAggregationProcessor {
         cols.put(INDEX_COLUMN, new Column(INDEX_COLUMN, "str", false, false));
         // One answer for the whole index: each terms level at its final size.
         return evaluate(builders, plan, cols, shardTables, from, InfinoQueryTranslator.ALL, predicates, counter, null, false, null);
+    }
+
+    /**
+     * The {@code branches} of the tables that hold a row the query keeps, by {@code rows}, how many
+     * each holds (null: not known): any other adds nothing to their union but the time to plan it.
+     * One branch when no table holds any, as a union needs one.
+     */
+    private static List<String> holdingRows(List<String> branches, List<Long> rows) {
+        if (rows == null) {
+            return branches;
+        }
+        List<String> holding = new ArrayList<>();
+        for (int i = 0; i < branches.size(); i++) {
+            if (rows.get(i) == null || rows.get(i) > 0) {
+                holding.add(branches.get(i));
+            }
+        }
+        return holding.isEmpty() ? branches.subList(0, 1) : holding;
     }
 
     /**
@@ -9005,6 +9023,9 @@ public class InfinoAggregationProcessor {
             if (rows == null && i > 0 && cut.isEmpty() && dropped.isEmpty()) {
                 rows = level.terms ? walkedNestedTerms(chain, i, from, where, restriction, kept) : walkedHistogram(chain, i, from, where, restriction, kept);
             }
+            if (rows == null && i > 0 && level.terms && !dropsUnderMinimum) {
+                rows = pickNestedTerms(level, i, inner.get(), kept, mostBuckets(chain, kept, i));
+            }
             if (rows == null) {
                 if (dropsUnderMinimum && !minimumLast) {
                     rows = levelRows(level, minimumRanked(level, i, inner.get(), parents), mostBuckets(chain, kept, i));
@@ -10856,6 +10877,29 @@ public class InfinoAggregationProcessor {
             }
         }
         return topTerms(level, groups, fusedKeyedTotal);
+    }
+
+    /**
+     * {@link #pickTopTerms} for terms level {@code i} under other levels: its groups read once by
+     * their bare GROUP BY and ranked here under each of {@code kept}, so the engine plans no window
+     * statement, whose order by an address alone is an expression of hundreds of terms. Null, for the
+     * window statement to answer, for a key or an order not ranked here, for more than
+     * {@link #MAX_WALKED_ROWS} groups, and for more than {@code most} buckets.
+     */
+    private static List<Map<String, Object>> pickNestedTerms(Grouped level, int i, String inner, List<List<Object>> kept, long most) {
+        if (!WALKED_TERMS_KEYS.contains(level.keyKind)
+            || kept.size() > MAX_WALKED_ROWS
+            || sortTermsOf(level.orderTemplate, level.metrics) == null
+            || MANY_GROUPS.get(inner.hashCode()) != null) {
+            return null;
+        }
+        List<Map<String, Object>> groups = sqlRows(inner + " LIMIT " + (MAX_WALKED_ROWS + 1));
+        if (groups.size() > MAX_WALKED_ROWS) {
+            MANY_GROUPS.put(inner.hashCode(), Boolean.TRUE);
+            return null;
+        }
+        List<Map<String, Object>> rows = levelOfGroups(level, i, groups, kept, true);
+        return rows == null || rows.size() > most ? null : rows;
     }
 
     /**
