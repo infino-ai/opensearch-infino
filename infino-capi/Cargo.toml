@@ -37,14 +37,16 @@ crate-type = ["cdylib", "rlib"]
 # 1.3.3 reads a `SELECT ... WHERE ... LIMIT` page of one table without planning
 # a statement; 1.4.1 takes a keyword index on a column of string lists; 1.4.4
 # fixes statements that failed on a grouped column with a dot or upper case in
-# its name, float zeros in ranges and sorts, and time zones. Since 0.11.26
+# its name, float zeros in ranges and sorts, and time zones; 1.4.6 merges a
+# wide table's superfiles without searching every text column for each one,
+# which held the table's updates up for tens of seconds. Since 0.11.26
 # the engine writes the manifest list format 4.0, which builds before 0.11.26
 # cannot read. From 0.13.11 the bridge sends fence tokens (infino-ai/infino#1590):
 # a table's first takeover moves its manifest list to major 6, which engines
 # before 0.13.11 refuse to open, and from 1.1.0 every commit writes manifest
 # parts at format 4.0, which engines before 1.1.0 refuse, so every node must run
 # this build (see "Upgrading and downgrading" in the README).
-infino = { version = "=1.4.4", features = ["remote", "graph-index", "metering"] }
+infino = { version = "=1.4.7", features = ["remote", "graph-index", "metering"] }
 # serde_json comes re-exported from infino, so the two never disagree.
 # Same major as infino so the delete-predicate Expr is the same type infino expects.
 datafusion = "56"
