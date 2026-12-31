@@ -762,7 +762,7 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
                         assertEquals(List.of("u" + hour, (long) most), List.of(user.getKeyAsString(), user.getDocCount()));
                     }
                 });
-                List<String> named = read.sql.stream().map(sql -> sql.substring("[infino] sql: ".length()).replaceFirst(" -> \\d+ chars$", "")).filter(sql -> sql.contains("_infino_kept")).toList();
+                List<String> named = read.sql.stream().map(sql -> sql.substring("[infino] sql: ".length()).replaceFirst(" -> \\d+ (chars|bytes)$", "")).filter(sql -> sql.contains("_infino_kept")).toList();
                 assertFalse(under.getType(), named.isEmpty());
                 named.forEach(sql -> assertThat(sql, InfinoNative.sqlRows(sql).size(), lessThanOrEqualTo(hours * most)));
             }

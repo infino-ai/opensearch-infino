@@ -63,6 +63,7 @@ import java.util.function.BooleanSupplier;
 import java.util.function.UnaryOperator;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 /**
  * Loads the Infino cdylib once per node and holds a single connection.
@@ -3732,7 +3733,7 @@ public final class InfinoNative {
     }
 
     public static List<Map<String, Object>> sqlRows(String q) {
-        return rows(sql(q));
+        return sqlRowsWithin(q, Integer.MAX_VALUE).rows().stream().<Map<String, Object>>map(HashMap::new).collect(Collectors.toCollection(ArrayList::new));
     }
 
     /** The rows of {@code q}, or null when their values pass {@code maxBytes}, which are then never handed over. */
@@ -3742,7 +3743,11 @@ public final class InfinoNative {
         Pointer p = lib.infino_sql_columns(connForSql(q), q, maxBytes, len);
         long bytes = p == null ? -1 : len[0];
         if (bytes < 0) {
-            takeOrThrow(p);
+            try {
+                takeOrThrow(p);
+            } catch (InfinoException e) {
+                throw tooManyConnectives(e);
+            }
             log.debug("[infino] sql: {} -> past {} bytes", q, maxBytes);
             return null;
         }
