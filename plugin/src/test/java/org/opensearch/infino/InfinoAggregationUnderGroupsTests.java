@@ -207,6 +207,8 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
         withStatements(statements, () -> found.add(search(QueryBuilders.matchAllQuery(), levels(List.of("flag", "decimal"), KEYS, odd))));
         assertTrue(statements.sql.size() + " statements", statements.sql.size() < 20);
         assertHoldWhatTheyHoldAlone(found.get(0), List.of("flag", "decimal"), QueryBuilders.boolQuery(), odd);
+        // A document is in the bucket of each of its values.
+        assertHoldWhatTheyHoldAlone(search(QueryBuilders.matchAllQuery(), levels(List.of("several"), KEYS, odd)), List.of("several"), QueryBuilders.boolQuery(), odd);
     }
 
     /** A terms level of {@code size} over each of {@code fields}, in the order of their keys, one under another. */
