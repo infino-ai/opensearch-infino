@@ -27,6 +27,7 @@ import org.opensearch.core.index.Index;
 import org.opensearch.core.xcontent.MediaTypeRegistry;
 import org.opensearch.index.query.BoolQueryBuilder;
 import org.opensearch.index.query.ExistsQueryBuilder;
+import org.opensearch.index.query.MatchAllQueryBuilder;
 import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.indices.breaker.HierarchyCircuitBreakerService;
 import org.opensearch.search.aggregations.Aggregations;
@@ -49,13 +50,18 @@ import org.opensearch.search.aggregations.bucket.histogram.DateHistogramInterval
 import org.opensearch.search.aggregations.bucket.histogram.DoubleBounds;
 import org.opensearch.search.aggregations.bucket.histogram.Histogram;
 import org.opensearch.search.aggregations.bucket.histogram.LongBounds;
+import org.opensearch.search.aggregations.bucket.terms.IncludeExclude;
 import org.opensearch.search.aggregations.bucket.terms.Terms;
 import org.opensearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
+import org.opensearch.search.aggregations.metrics.Avg;
 import org.opensearch.search.aggregations.metrics.Cardinality;
 import org.opensearch.search.aggregations.metrics.CardinalityAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.InternalCardinality;
 import org.opensearch.search.aggregations.metrics.InternalTDigestPercentiles;
+import org.opensearch.search.aggregations.metrics.Max;
+import org.opensearch.search.aggregations.metrics.Min;
 import org.opensearch.search.aggregations.metrics.NumericMetricsAggregation;
+import org.opensearch.search.aggregations.metrics.Stats;
 import org.opensearch.search.aggregations.metrics.Sum;
 import org.opensearch.search.aggregations.metrics.SumAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.TopHits;
@@ -74,6 +80,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.LongSummaryStatistics;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.Set;
@@ -265,13 +272,13 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
      * and without a value standing in for it, and a table without one of the fields.
      */
     public void testTermsOverSeveralAreTheStatementsWhenComputedFromTheRows() {
-        String mapping = "{\"properties\":{\"p\":{\"type\":\"keyword\"},\"c\":{\"type\":\"ip\"},\"n\":{\"type\":\"long\"},\"f\":{\"type\":\"boolean\"}}}";
+        String mapping = "{\"properties\":{\"p\":{\"type\":\"keyword\"},\"c\":{\"type\":\"ip\"},\"n\":{\"type\":\"long\"},\"at\":{\"type\":\"date\"},\"f\":{\"type\":\"boolean\"}}}";
         String[] tables = { "over_several_rows_a", "over_several_rows_b", "over_several_rows_c" };
         try {
             for (int t = 0; t < tables.length; t++) {
                 boolean lacksC = t == 2;
                 InfinoNative.dropTable(tables[t]);
-                InfinoNative.ensureTable(tables[t], lacksC ? "{\"properties\":{\"p\":{\"type\":\"keyword\"},\"n\":{\"type\":\"long\"}}}" : mapping);
+                InfinoNative.ensureTable(tables[t], lacksC ? "{\"properties\":{\"p\":{\"type\":\"keyword\"},\"n\":{\"type\":\"long\"},\"at\":{\"type\":\"date\"}}}" : mapping);
                 List<String> docs = new ArrayList<>();
                 for (int i = 0; i < 80; i++) {
                     List<String> fields = new ArrayList<>();
@@ -285,24 +292,53 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
                     if (rarely() == false) {
                         fields.add("\"n\":" + randomIntBetween(-5, 5));
                     }
+                    if (rarely() == false) {
+                        fields.add("\"at\":" + randomLongBetween(-TimeUnit.DAYS.toMillis(9_000), TimeUnit.DAYS.toMillis(20_000)));
+                    }
                     docs.add("{" + String.join(",", fields) + "}");
                 }
                 index(tables[t], docs);
             }
             for (int size : new int[] { 1, 2, 4, 20 }) {
-                for (BucketOrder order : List.of(BucketOrder.count(false), BucketOrder.key(true), BucketOrder.key(false))) {
-                    TermsAggregationBuilder p = AggregationBuilders.terms("a").field("p").size(size).shardSize(size).order(order);
-                    TermsAggregationBuilder c = AggregationBuilders.terms("b").field("c").size(size).shardSize(size).order(order);
+                for (List<BucketOrder> orders : List.of(
+                    List.of(BucketOrder.count(false), BucketOrder.count(false)),
+                    List.of(BucketOrder.key(true), BucketOrder.key(true)),
+                    List.of(BucketOrder.key(false), BucketOrder.key(false)),
+                    List.of(BucketOrder.aggregation("dn", false), BucketOrder.aggregation("s.sum", false)),
+                    List.of(BucketOrder.aggregation("total", true), BucketOrder.aggregation("s.max", true)),
+                    // The last table has no c, so each of its groups ties.
+                    List.of(BucketOrder.aggregation("dc", true), BucketOrder.aggregation("dp", false)),
+                    List.of(BucketOrder.aggregation("dc", false), BucketOrder.aggregation("s.min", false)),
+                    List.of(BucketOrder.aggregation("last", false), BucketOrder.aggregation("when.avg", true)),
+                    List.of(BucketOrder.compound(BucketOrder.aggregation("total", false), BucketOrder.count(false)), BucketOrder.aggregation("s.avg", false))
+                )) {
+                    TermsAggregationBuilder p = AggregationBuilders.terms("a").field("p").size(size).shardSize(size).order(orders.get(0));
+                    TermsAggregationBuilder c = AggregationBuilders.terms("b").field("c").size(size).shardSize(size).order(orders.get(1));
                     TermsAggregationBuilder n = AggregationBuilders.terms("d").field("n").size(size).shardSize(size);
                     if (randomBoolean()) {
                         p.missing(randomFrom("none", "p1"));
                         c.missing(randomFrom("10.0.0.99", "10.0.0.3"));
                         n.missing(randomFrom(-9, 3));
                     }
+                    if (randomBoolean()) {
+                        p.includeExclude(randomFrom(
+                            new IncludeExclude("p[0-4]", randomBoolean() ? null : "p2"),
+                            new IncludeExclude(new String[] { "p0", "p1", "p2", "absent" }, randomBoolean() ? null : new String[] { "p2" })
+                        ));
+                    }
+                    if (randomBoolean()) {
+                        c.includeExclude(new IncludeExclude(new String[] { "10.0.0.3", "::ffff:10.0.0.4", "10.0.0.5", "10.0.0.99" }, null));
+                    }
+                    if (randomBoolean()) {
+                        n.includeExclude(new IncludeExclude(randomBoolean() ? null : new long[] { -5, 0, 3, 4 }, new long[] { 4, -9 }));
+                    }
                     AggregationBuilder agg = p.subAggregation(AggregationBuilders.cardinality("dc").field("c"))
                         .subAggregation(AggregationBuilders.cardinality("dn").field("n"))
+                        .subAggregation(AggregationBuilders.sum("total").field("n"))
+                        .subAggregation(AggregationBuilders.max("last").field("at"))
                         .subAggregation(
                             c.subAggregation(AggregationBuilders.cardinality("dp").field("p"))
+                                .subAggregation(AggregationBuilders.stats("when").field("at"))
                                 .subAggregation(AggregationBuilders.stats("s").field("n"))
                                 .subAggregation(n.subAggregation(AggregationBuilders.cardinality("df").field("f")))
                         );
@@ -561,6 +597,18 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
                         assertEquals(statements.toString(), sizes.get(table) <= bound || query instanceof RangeQueryBuilder, read);
                     }
                 }
+                // Figures without groups, over rows counted from an index, are read from the rows of a small table alone.
+                for (QueryBuilder query : List.of(QueryBuilders.matchAllQuery(), QueryBuilders.termQuery("user", "u1"))) {
+                    SearchSourceBuilder source = new SearchSourceBuilder().size(0).query(query).aggregation(AggregationBuilders.sum("s").field("latency"));
+                    InfinoSearch.Searched[] searched = new InfinoSearch.Searched[1];
+                    List<String> statements = statementsOf(() -> searched[0] = searchTables(List.of(large, small), source)).stream()
+                        .filter(sql -> sql.contains('"' + table + '"'))
+                        .toList();
+                    assertEquals(statements.toString(), List.of(sizes.get(table) <= bound), statements.stream().map(InfinoAggregationOverSeveralTests::readsRows).toList());
+                    IntStream kept = IntStream.range(0, sizes.get(table)).filter(i -> query instanceof MatchAllQueryBuilder || i % USERS == 1);
+                    IntStream beside = IntStream.range(0, ROWS).filter(i -> query instanceof MatchAllQueryBuilder || i % USERS == 1);
+                    assertEquals(kept.asLongStream().sum() + beside.sum(), searched[0].response().getAggregations().<Sum>get("s").getValue(), 0);
+                }
             }
         } finally {
             sizes.keySet().forEach(InfinoNative::dropTable);
@@ -810,6 +858,7 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
         for (AggregationBuilder kept : List.of(
             distinct,
             AggregationBuilders.terms("a").field("uid").subAggregation(distinct),
+            AggregationBuilders.terms("a").field("uid").order(BucketOrder.aggregation("c", false)).subAggregation(distinct),
             AggregationBuilders.terms("a").field("uid").subAggregation(AggregationBuilders.terms("b").field("uid").subAggregation(distinct))
         )) {
             assertTrue(kept.toString(), new InfinoRowReads(List.of(kept)).any(plan, true));
@@ -817,7 +866,6 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
         for (AggregationBuilder left : List.of(
             AggregationBuilders.percentiles("a").field("uid"),
             AggregationBuilders.terms("a").field("uid").minDocCount(2).subAggregation(distinct),
-            AggregationBuilders.terms("a").field("uid").order(BucketOrder.aggregation("c", false)).subAggregation(distinct),
             AggregationBuilders.terms("a").field("tags").subAggregation(distinct),
             AggregationBuilders.terms("a").field("uid").subAggregation(AggregationBuilders.terms("b").field("uid").minDocCount(2).subAggregation(distinct)),
             AggregationBuilders.terms("a").field("uid").minDocCount(0).subAggregation(distinct),
@@ -836,10 +884,10 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
         // The top level is computed from the rows even though the one under it is not.
         AggregationBuilder half = AggregationBuilders.terms("a").field("uid").subAggregation(AggregationBuilders.terms("b").field("uid").minDocCount(2));
         assertTrue(new InfinoRowReads(List.of(half)).any(plan, false));
-        // The level below is computed from the rows even though a statement orders the top one.
+        // The level below is computed from the rows even though a statement counts the top one.
         AggregationBuilder under = AggregationBuilders.terms("a")
             .field("uid")
-            .order(BucketOrder.aggregation("c", false))
+            .minDocCount(2)
             .subAggregation(distinct)
             .subAggregation(AggregationBuilders.terms("b").field("uid"));
         assertTrue(new InfinoRowReads(List.of(under)).any(plan, false));
@@ -945,7 +993,9 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
                         .minDocCount(minimum),
                     AggregationBuilders.histogram("a").field("n").interval(3).offset(1).minDocCount(minimum)
                 )) {
-                    agg.subAggregation(AggregationBuilders.cardinality("dc").field("c")).subAggregation(AggregationBuilders.stats("s").field("n"));
+                    agg.subAggregation(AggregationBuilders.cardinality("dc").field("c"))
+                        .subAggregation(AggregationBuilders.stats("s").field("n"))
+                        .subAggregation(AggregationBuilders.stats("when").field("at"));
                     for (AggregationBuilder whole : List.of(agg, AggregationBuilders.terms("a").field("p").size(3).shardSize(3).subAggregation(agg))) {
                         InternalAggregations[] answers = new InternalAggregations[1];
                         assertEquals("one read a table", tables.length, statementsOf(() -> answers[0] = over(whole, true, tables)).size());
@@ -969,7 +1019,6 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
         Map<Index, String> tables = Map.of(a, MULTI_A, b, MULTI_B);
         List<AggregationBuilder> unanswered = List.of(
             AggregationBuilders.percentiles("a").field("n"),
-            AggregationBuilders.terms("a").field("uid").order(BucketOrder.aggregation("c", false)).subAggregation(AggregationBuilders.cardinality("c").field("uid")),
             AggregationBuilders.terms("a").field("uid").minDocCount(2).subAggregation(AggregationBuilders.cardinality("c").field("uid")),
             AggregationBuilders.terms("a").field("tags").subAggregation(AggregationBuilders.cardinality("c").field("uid")),
             AggregationBuilders.terms("a").field("ghost").subAggregation(AggregationBuilders.cardinality("c").field("uid")),
@@ -1035,6 +1084,62 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
             .aggregation(AggregationBuilders.terms("latencies").field("latency").subAggregation(AggregationBuilders.cardinality("c").field("user")));
         List<String> statements = statementsOf(() -> searchWith(List.of(new Index("over_several_a", "_na_")), source));
         assertEquals(statements.toString(), 1, statements.size());
+    }
+
+    /** Metrics of dates and whole numbers over small indices are computed from one read of each, with a query and without. */
+    public void testMetricsOfDatesAreComputedFromTheRows() {
+        String[] tables = { "over_several_figures_a", "over_several_figures_b" };
+        List<Index> indices = Arrays.stream(tables).map(t -> new Index(t, "_na_")).toList();
+        try {
+            List<long[]> rows = new ArrayList<>();
+            for (String table : tables) {
+                InfinoNative.dropTable(table);
+                InfinoNative.ensureTable(table, "{\"properties\":{\"at\":{\"type\":\"date\"},\"n\":{\"type\":\"long\"}}}");
+                List<String> docs = new ArrayList<>();
+                for (int i = 0; i < 40; i++) {
+                    // Before 1970 too, and some documents without a date.
+                    long at = randomLongBetween(-TimeUnit.DAYS.toMillis(9_000), TimeUnit.DAYS.toMillis(20_000));
+                    boolean dated = i % 7 != 0;
+                    docs.add("{" + (dated ? "\"at\":" + at + "," : "") + "\"n\":" + i + "}");
+                    rows.add(dated ? new long[] { i, at } : new long[] { i });
+                }
+                index(table, docs);
+            }
+            // Every row, some, those without a date, and none.
+            for (int[] range : new int[][] { null, { 5, 30 }, { 7, 7 }, { 100, 200 } }) {
+                SearchSourceBuilder source = new SearchSourceBuilder().size(0)
+                    .query(range == null ? null : QueryBuilders.rangeQuery("n").gte(range[0]).lte(range[1]))
+                    .aggregation(AggregationBuilders.min("min").field("at"))
+                    .aggregation(AggregationBuilders.max("max").field("at"))
+                    .aggregation(AggregationBuilders.stats("stats").field("at"))
+                    .aggregation(AggregationBuilders.avg("avg").field("at"))
+                    .aggregation(AggregationBuilders.sum("sum").field("n"));
+                InfinoSearch.Searched[] searched = new InfinoSearch.Searched[1];
+                List<String> statements = statementsOf(() -> searched[0] = searchTables(indices, source));
+                assertTrue(statements.toString(), statements.size() <= tables.length && statements.stream().allMatch(sql -> readsRows(sql)));
+
+                List<long[]> kept = rows.stream().filter(row -> range == null || row[0] >= range[0] && row[0] <= range[1]).toList();
+                LongSummaryStatistics at = kept.stream().filter(row -> row.length > 1).mapToLong(row -> row[1]).summaryStatistics();
+                boolean none = at.getCount() == 0;
+                Aggregations answer = searched[0].response().getAggregations();
+                assertEquals(kept.size(), searched[0].response().getHits().getTotalHits().value());
+                // Beside a page of hits, whose total is known before the metrics are computed.
+                assertEquals(answerOf(searched[0]), answerOf(searchTables(indices, source.shallowCopy().size(5))));
+                for (Index alone : indices) {
+                    assertEquals(answerOf(searchTables(List.of(alone), source)), answerOf(searchTables(List.of(alone), source.shallowCopy().size(5))));
+                }
+                assertEquals(none ? Double.POSITIVE_INFINITY : at.getMin(), answer.<Min>get("min").getValue(), 0);
+                assertEquals(none ? Double.NEGATIVE_INFINITY : at.getMax(), answer.<Max>get("max").getValue(), 0);
+                assertEquals(at.getCount(), answer.<Stats>get("stats").getCount());
+                assertEquals(at.getSum(), answer.<Stats>get("stats").getSum(), 0);
+                assertEquals(none ? Double.NaN : (double) at.getSum() / at.getCount(), answer.<Avg>get("avg").getValue(), 0);
+                assertEquals(kept.stream().mapToLong(row -> row[0]).sum(), answer.<Sum>get("sum").getValue(), 0);
+            }
+        } finally {
+            for (String table : tables) {
+                InfinoNative.dropTable(table);
+            }
+        }
     }
 
     /** Rows of long strings are read once, then left to the statements, with the same answers. */

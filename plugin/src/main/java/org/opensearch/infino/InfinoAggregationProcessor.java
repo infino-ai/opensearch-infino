@@ -78,7 +78,6 @@ import org.opensearch.search.aggregations.bucket.range.InternalDateRange;
 import org.opensearch.search.aggregations.bucket.range.InternalRange;
 import org.opensearch.search.aggregations.bucket.range.RangeAggregationBuilder;
 import org.opensearch.search.aggregations.bucket.range.RangeAggregator;
-import org.opensearch.search.aggregations.bucket.terms.IncludeExclude;
 import org.opensearch.search.aggregations.bucket.terms.LongTerms;
 import org.opensearch.search.aggregations.bucket.terms.SignificantStringTerms;
 import org.opensearch.search.aggregations.bucket.terms.SignificantTermsAggregationBuilder;
@@ -505,7 +504,8 @@ public class InfinoAggregationProcessor {
      * picked here ({@link #pickTopTerms}), so the same search does not read
      * them again only to leave them to the window statement. Two statements
      * that share a hash only lose the faster pick: both ways rank alike,
-     * whole numbers past 2^53 aside, which the pick compares as doubles.
+     * whole numbers past 2^53 aside, which are compared as doubles, as stock
+     * does, wherever groups are ranked here ({@link #sortTerms}).
      */
     private static final Cache<Integer, Boolean> MANY_GROUPS = CacheBuilder.<Integer, Boolean>builder()
         .setExpireAfterWrite(TimeValue.timeValueMinutes(10))
@@ -2575,9 +2575,9 @@ public class InfinoAggregationProcessor {
      * but a mapped field). {@code values} is where a field keeps its values
      * for the documents that give it several (null when none does), and
      * {@code onlyWhere} the predicate a metric under a filter reads such a
-     * field's values where. {@code withStandIn} is how a row gives the key
-     * when a {@code missing} value stands in for an absent one of a column
-     * (null for any other source). {@code inMillis} is whether every value is
+     * field's values where. {@code rowKey} is how a row gives the key
+     * when it is not the column's own value: a {@code missing} value stands in
+     * for an absent one, or an include/exclude drops some (null for any other source). {@code inMillis} is whether every value is
      * known to be a timestamp in milliseconds.
      */
     record Source(
@@ -2589,7 +2589,7 @@ public class InfinoAggregationProcessor {
         String dateFormat,
         Values values,
         String onlyWhere,
-        WalkedKey withStandIn,
+        WalkedKey rowKey,
         boolean inMillis
     ) {
         Source(String expr, SqlType type, String label, UnaryOperator<String> mask) {
@@ -2625,7 +2625,7 @@ public class InfinoAggregationProcessor {
                 values,
                 null,
                 null,
-                list == null && c.readAs() != null && c.readAs().inMillis()
+                list == null && heldInMillis(c)
             );
         }
 
@@ -2792,6 +2792,15 @@ public class InfinoAggregationProcessor {
                 return new Source(expr, type, label, mask, null, dateFormat, values, both);
             }
             return new Source("CASE WHEN " + predicate + " THEN (" + expr + ") END", type, label, mask, null, dateFormat, null, null);
+        }
+
+        /** This source where {@code filter} keeps its value and no value elsewhere, as a row gives it too when {@link WalkedKey} can. */
+        Source keeping(InfinoIncludeExclude.KeyFilter filter) {
+            WalkedKey key = filter.keeps() == null ? null : walkedKey(this);
+            Source kept = where(filter.test().apply(expr));
+            return key == null
+                ? kept
+                : new Source(kept.expr, type, label, mask, null, dateFormat, null, null, new WalkedKey(key.column(), key.standIn(), null, filter.keeps()), false);
         }
 
         boolean masked() {
@@ -3779,9 +3788,9 @@ public class InfinoAggregationProcessor {
 
     /**
      * A terms level's include/exclude ({@code filter}, which keeps some keys
-     * only). {@code column} is the keyword column the key is when its values
-     * may be read and kept outside a statement: no document gives the field
-     * several values and no missing value stands in; null otherwise.
+     * only). {@code column} is the keyword column whose value counts may be
+     * filtered in place of a statement ({@link #filteredValueCounts}): no document
+     * gives the field several values and no missing value stands in; null otherwise.
      */
     record Filtering(InfinoIncludeExclude.KeyFilter filter, String column) {}
 
@@ -3890,8 +3899,8 @@ public class InfinoAggregationProcessor {
                         filtering = new Filtering(f, null);
                     } else {
                         boolean bare = c.column() != null && c.expr().equals(quoteIdent(c.column()));
-                        filtering = new Filtering(f, bare && f.strings() != null ? c.column() : null);
-                        c = c.where(f.test().apply(c.expr()));
+                        filtering = new Filtering(f, bare && kind == KeyKind.STR ? c.column() : null);
+                        c = c.keeping(f);
                         keyExpr = c.expr();
                     }
                 }
@@ -6799,7 +6808,7 @@ public class InfinoAggregationProcessor {
      * field that is the column itself, an integer or a date, with no hard bounds, child level,
      * top hits or missing value, over the plain table, whose metrics are
      * value counts of a column, or sums, averages, minimums, maximums or stats
-     * of an integer column. A date is keyed by stock's own {@link Rounding}.
+     * of an integer or date column. A date is keyed by stock's own {@link Rounding}.
      * Null, and the statement reads the groups, for any other histogram, when {@link #walkedRows} leaves the rows unread, or when
      * {@link #histogramOfRows} cannot answer as the statement would.
      */
@@ -6969,7 +6978,7 @@ public class InfinoAggregationProcessor {
     /**
      * The metrics of {@code level} as {@link #groupsOfRows} computes them
      * from rows: value counts of a column that is not a string, or sums,
-     * averages, minimums, maximums or stats of an integer column, or the
+     * averages, minimums, maximums or stats of an integer or date column, or the
      * cardinality of an integer, string or boolean column, each read as the
      * column is.
      * Null when the level has any other.
@@ -6981,7 +6990,7 @@ public class InfinoAggregationProcessor {
     private static List<WalkedMetric> walkedMetrics(List<Metric> planned) {
         List<WalkedMetric> metrics = new ArrayList<>();
         for (Metric m : planned) {
-            if (m.source == null || !rowComputed(m.kind, m.source.type()) || m.hdr() || !plainColumn(m.source)) {
+            if (m.source == null || !rowComputed(m.kind, m.source.type(), m.source.inMillis()) || m.hdr() || !plainColumn(m.source)) {
                 return null;
             }
             metrics.add(new WalkedMetric(m.kind, m.alias, m.source.column()));
@@ -6997,6 +7006,11 @@ public class InfinoAggregationProcessor {
         if (matched != null && matched <= mostRows && readsTable(plan) && where.equals(plan.query().where())) {
             return true;
         }
+        return smallTable();
+    }
+
+    /** Whether the whole table holds few enough rows to read. */
+    private boolean smallTable() {
         if (walkable == null) {
             Long tableRows = InfinoNative.countFromIndex(table, InfinoQueryTranslator.ALL);
             walkable = tableRows != null && tableRows <= mostRows;
@@ -7380,6 +7394,7 @@ public class InfinoAggregationProcessor {
             (isMetric(sub) ? metrics : levels).add(sub);
         }
         Set<String> key = new LinkedHashSet<>();
+        boolean listed = false;
         Column c = InfinoSearch.columnFor(plan.cols(), v.field());
         // A field this table does not have reads none of its columns; another index may have it.
         if (c != null) {
@@ -7390,7 +7405,7 @@ public class InfinoAggregationProcessor {
                 typed = (type == SqlType.INT || type == SqlType.STRING || type == SqlType.BOOL)
                     && (list == null || v.missing() == null && top && b.getSubAggregations().isEmpty());
             } else {
-                typed = list == null && (histogram ? type == SqlType.DATE || type == SqlType.INT && !dates : rowComputed(kind, type));
+                typed = list == null && (histogram ? type == SqlType.DATE || type == SqlType.INT && !dates : rowComputed(kind, type, heldInMillis(c)));
             }
             if (!typed || c.masked()) {
                 return false;
@@ -7398,11 +7413,12 @@ public class InfinoAggregationProcessor {
             key.add(c.name());
             if (list != null) {
                 key.add(list.name());
+                listed = true;
             }
         }
         Set<String> own = new LinkedHashSet<>(key);
         boolean grouped = !terms && !histogram
-            || b instanceof TermsAggregationBuilder t && t.includeExclude() == null && t.minDocCount() <= 1 && ordersByCountAndKey(t.order())
+            || b instanceof TermsAggregationBuilder t && (t.includeExclude() == null || !listed) && t.minDocCount() <= 1
             || b instanceof DateHistogramAggregationBuilder d && d.hardBounds() == null
             || b instanceof HistogramAggregationBuilder h && Grouped.hardBounds(h) == null;
         for (AggregationBuilder metric : metrics) {
@@ -7425,11 +7441,6 @@ public class InfinoAggregationProcessor {
         return grouped && all;
     }
 
-    /** Whether {@code order} uses only the count and the key, no metric ({@link #ordersByMetric}). */
-    private static boolean ordersByCountAndKey(BucketOrder order) {
-        return orderClause(order, List.of()) != null;
-    }
-
     /** The metric types {@link #walkedMetrics} computes. */
     static final Map<String, MetricKind> ROW_COMPUTED_METRICS = Map.of(
         "sum",
@@ -7448,10 +7459,16 @@ public class InfinoAggregationProcessor {
         MetricKind.CARDINALITY
     );
 
-    /** Whether a metric of {@code kind} over a column of {@code type} is computed from rows as a statement computes it. */
-    private static boolean rowComputed(MetricKind kind, SqlType type) {
+    /** Whether the table is known to hold {@code c}'s dates in milliseconds. */
+    static boolean heldInMillis(Column c) {
+        return c.readAs() != null && c.readAs().inMillis();
+    }
+
+    /** Whether a metric of {@code kind} over a column of {@code type}, dates known to be {@code inMillis} or not, is computed from rows as a statement computes it. */
+    private static boolean rowComputed(MetricKind kind, SqlType type, boolean inMillis) {
         return switch (kind) {
-            case SUM, AVG, MIN, MAX, STATS -> type == SqlType.INT;
+            // A sum rounds a finer date before 1970 down in a statement, and up from the rows read.
+            case SUM, AVG, MIN, MAX, STATS -> type == SqlType.INT || type == SqlType.DATE && inMillis;
             // A string would be read whole only to be counted.
             case VALUE_COUNT -> type != SqlType.STRING;
             case CARDINALITY -> type == SqlType.INT || type == SqlType.STRING || type == SqlType.BOOL;
@@ -7594,8 +7611,8 @@ public class InfinoAggregationProcessor {
      * small table, planning the grouped statement is most of its time.
      * Only where the computed groups are the statement's, value for value: a
      * terms level keyed by a column itself (a string, boolean, integer or ip
-     * column, a missing value standing in or not; no include/exclude or script), over the plain
-     * table, whose metrics {@link #walkedMetrics} computes. A field some
+     * column, a missing value standing in or not, an include/exclude or none,
+     * no script), over the plain table, whose metrics {@link #walkedMetrics} computes. A field some
      * document gives several values is walked too ({@link #walkedValues}),
      * with no metrics. Null, and the statement reads the groups, for any
      * other level, when {@link #walkedRows} leaves the rows unread, or when
@@ -7605,7 +7622,6 @@ public class InfinoAggregationProcessor {
     private List<Map<String, Object>> walkedTerms(Grouped level, String from, String where, boolean present) {
         if (table == null
             || !level.terms
-            || level.filtering != null
             || level.within != null
             || level.minDocCount > 1
             || !from.equals(InfinoQueryTranslator.quoteIdent(table))
@@ -7782,9 +7798,8 @@ public class InfinoAggregationProcessor {
      * every level's column ({@link #walkedRows}).
      * Only where every level down to this one is a terms level keyed by a
      * column itself ({@link #walkedKey}, one of {@link #WALKED_TERMS_KEYS}),
-     * over the plain table, and this level has no include/exclude, minimum
-     * count above 1 or condition of its own, orders by count and key only
-     * ({@link #ordersByMetric}), and has metrics {@link #walkedMetrics} computes.
+     * over the plain table, and this level has no minimum count above 1 or
+     * condition of its own, and metrics {@link #walkedMetrics} computes.
      * Null, for the window statement, for any other level, when
      * {@link #walkedRows} leaves the rows unread, or when {@link #nestedTermsOfRows}
      * cannot answer as the statement would.
@@ -7816,28 +7831,35 @@ public class InfinoAggregationProcessor {
         if (rows == null) {
             return null;
         }
-        return nestedTermsOfRows(rows, keys, kept, metrics, level.orderTemplate, level.keyKind, level.size);
+        return nestedTermsOfRows(rows, keys, kept, metrics, sortTermsOf(level.orderTemplate, level.metrics), level.keyKind, level.size);
     }
 
-    /** Whether a terms level's groups are its rows' alone: no condition or minimum count of its own, and an order by count and key only. */
+    /** Whether a terms level's groups are its rows' alone: no condition or minimum count of its own. */
     private static boolean countedFromRows(Grouped level) {
-        return level.filtering == null && level.within == null && level.minDocCount <= 1 && !ordersByMetric(level);
+        return level.within == null && level.minDocCount <= 1;
     }
 
     /**
      * A level's key as a row gives it: its value of {@code column}, or {@code standIn} where it has none
      * (null when nothing stands in). With {@code bucketOf}, a histogram's: the bucket of the value,
-     * {@link #UNSERVED_KEY} for one the statement must group.
+     * {@link #UNSERVED_KEY} for one the statement must group. With {@code keeps}, null for a value it drops.
      */
-    record WalkedKey(String column, Object standIn, LongFunction<Object> bucketOf) {
+    record WalkedKey(String column, Object standIn, LongFunction<Object> bucketOf, Predicate<Object> keeps) {
         WalkedKey(String column, Object standIn) {
-            this(column, standIn, null);
+            this(column, standIn, null, null);
+        }
+
+        WalkedKey(String column, Object standIn, LongFunction<Object> bucketOf) {
+            this(column, standIn, bucketOf, null);
         }
 
         Object of(Map<String, Object> row) {
             Object value = row.get(column);
             if (value == null) {
-                return standIn;
+                value = standIn;
+            }
+            if (value == null || keeps != null && !keeps.test(value)) {
+                return null;
             }
             if (bucketOf == null) {
                 return value;
@@ -7846,9 +7868,9 @@ public class InfinoAggregationProcessor {
         }
     }
 
-    /** How a row gives {@code source}'s value: its column's own, or one a missing value stands in for; null for any other source. */
+    /** How a row gives {@code source}'s value: its column's own, one a missing value stands in for, or none where an include/exclude drops it; null for any other source. */
     private static WalkedKey walkedKey(Source source) {
-        return plainColumn(source) ? new WalkedKey(source.column(), null) : source.withStandIn();
+        return plainColumn(source) ? new WalkedKey(source.column(), null) : source.rowKey();
     }
 
     /** The key of each of {@code levels}, when every one is a terms level keyed by a column itself ({@link #WALKED_TERMS_KEYS}) or a {@link #plainHistogram}; null otherwise. */
@@ -7905,8 +7927,8 @@ public class InfinoAggregationProcessor {
             // A shard sends every bucket of a histogram, in key order.
             levels.add(
                 level.terms
-                    ? new WalkedLevel(metrics, level.orderTemplate, level.keyKind, level.size)
-                    : new WalkedLevel(metrics, "{key} ASC", KeyKind.LONG, Integer.MAX_VALUE)
+                    ? new WalkedLevel(metrics, sortTermsOf(level.orderTemplate, level.metrics), level.keyKind, level.size)
+                    : new WalkedLevel(metrics, List.of(COUNT_AND_KEY_TERMS.get("{key} ASC")), KeyKind.LONG, Integer.MAX_VALUE)
             );
         }
         List<WalkedMetric> metrics = histogram ? walkedMetrics(last) : List.of();
@@ -7944,8 +7966,8 @@ public class InfinoAggregationProcessor {
 
     /**
      * The figures of {@code metrics} over every row of {@code from}, as one
-     * statement's row gives them, computed from the rows the search read
-     * already of one table, or from the values ({@link #distinctOfValues}) or
+     * statement's row gives them, computed from the rows of one table
+     * ({@link #walkedRows}), or from the values ({@link #distinctOfValues}) or
      * the rows of each of several. Null when neither gives them.
      */
     private Map<String, Object> walkedFigures(List<Metric> metrics, String from, String where) {
@@ -7965,10 +7987,16 @@ public class InfinoAggregationProcessor {
             }
             return figures;
         }
-        if (walked == null || table == null || !from.equals(InfinoQueryTranslator.quoteIdent(table)) || !keptRowsHold(List.of(), where, walked)) {
+        // Uncounted, the statement counts the rows too.
+        if (walked == null || table == null || matched == null || !from.equals(InfinoQueryTranslator.quoteIdent(table))) {
             return null;
         }
-        return figuresOfRows(keptRows.rows(), walked);
+        // Of a larger table, one row of figures costs less than the rows kept, unless they are read already.
+        if (!keptRowsHold(List.of(), where, walked) && !(mayWalk(where) && smallTable())) {
+            return null;
+        }
+        List<Map<String, Object>> rows = walkedRows(List.of(), where, walked);
+        return rows == null ? null : figuresOfRows(rows, walked);
     }
 
     /**
@@ -8060,7 +8088,7 @@ public class InfinoAggregationProcessor {
     }
 
     /** How {@link #termsOverShards} counts one level: its metrics, its order over keys of its kind, and how many groups it keeps. */
-    record WalkedLevel(List<WalkedMetric> metrics, String orderTemplate, KeyKind keyKind, int size) {}
+    record WalkedLevel(List<WalkedMetric> metrics, List<SortTerm> order, KeyKind keyKind, int size) {}
 
     /**
      * The groups of nested terms {@code levels}, keyed by {@code keys}, over
@@ -8104,7 +8132,7 @@ public class InfinoAggregationProcessor {
                 down,
                 kept,
                 level.metrics(),
-                level.orderTemplate(),
+                level.order(),
                 level.keyKind(),
                 level.size()
             );
@@ -8129,7 +8157,9 @@ public class InfinoAggregationProcessor {
     private static ShardRows withoutDroppedGroups(List<Map<String, Object>> rows, List<WalkedKey> keys, List<List<Object>> kept, WalkedLevel level) {
         Map<List<String>, Long> dropped = new HashMap<>();
         Map<List<String>, Long> errors = new HashMap<>();
-        List<SortTerm> order = sortTermsOf(level.orderTemplate(), List.of());
+        // A shard ranks its groups by its own figures: only the metrics the order reads.
+        Set<String> ranked = level.order().stream().filter(term -> term.by() != null).map(term -> term.by().metric().alias).collect(Collectors.toSet());
+        List<WalkedMetric> ranking = level.metrics().stream().filter(m -> ranked.contains(m.alias())).toList();
         int depth = keys.size() - 1;
         List<Map<String, Object>> out = new ArrayList<>(rows.size());
         Map<List<String>, List<Map<String, Object>>> under = rowsUnder(rows, keys.subList(0, depth), kept);
@@ -8137,7 +8167,7 @@ public class InfinoAggregationProcessor {
             return null;
         }
         for (Map.Entry<List<String>, List<Map<String, Object>>> parent : under.entrySet()) {
-            List<Map<String, Object>> groups = termsOfRows(parent.getValue(), keys.get(depth), false, List.of());
+            List<Map<String, Object>> groups = termsOfRows(parent.getValue(), keys.get(depth), false, ranking);
             if (groups == null) {
                 return null;
             }
@@ -8145,7 +8175,7 @@ public class InfinoAggregationProcessor {
                 out.addAll(parent.getValue());
                 continue;
             }
-            sortTerms(order, level.keyKind(), "k0", groups);
+            sortTerms(level.order(), level.keyKind(), "k0", groups);
             errors.merge(parent.getKey(), asLong(groups.get(level.size() - 1).get("doc_count")), Long::sum);
             Set<Object> past = new HashSet<>();
             for (Map<String, Object> group : groups.subList(level.size(), groups.size())) {
@@ -8207,7 +8237,7 @@ public class InfinoAggregationProcessor {
      * the level's last, and its metrics' columns): for each parent bucket of
      * {@code kept}, in that order, the groups {@link #termsOfRows} gives over
      * the rows under it, the rows missing the level's key in none, sorted by
-     * {@code orderTemplate} over keys of {@code keyKind} as the statement's
+     * {@code order} over keys of {@code keyKind} as the statement's
      * ORDER BY sorts them, the first {@code size} kept, each with every
      * level's key ({@code k0} to {@code kN}), its rank {@code rn} from 1, and
      * {@code keyed_total}, the rows of every group under the parent. A parent
@@ -8220,11 +8250,10 @@ public class InfinoAggregationProcessor {
         List<WalkedKey> keys,
         List<List<Object>> kept,
         List<WalkedMetric> metrics,
-        String orderTemplate,
+        List<SortTerm> order,
         KeyKind keyKind,
         int size
     ) {
-        List<SortTerm> order = sortTermsOf(orderTemplate, List.of());
         int depth = keys.size() - 1;
         Map<List<String>, List<Map<String, Object>>> under = rowsUnder(rows, keys.subList(0, depth), kept);
         if (under == null) {
@@ -8966,8 +8995,7 @@ public class InfinoAggregationProcessor {
                 boolean picks = i == 0
                     && level.terms
                     && cut.isEmpty()
-                    && (!dropsUnderMinimum || minimumLast)
-                    && !ordersByMetric(level);
+                    && (!dropsUnderMinimum || minimumLast);
                 List<Map<String, Object>> walked = null;
                 if (together == null && picks && (readAhead.isEmpty() || !readAhead.containsKey(inner.get()))) {
                     // The level's groups computed from the rows, when they can be, for
@@ -10610,7 +10638,7 @@ public class InfinoAggregationProcessor {
      * column's value counts as the first level does; nothing for any other.
      */
     private void filteredTopTerms(Spec spec, Translation q) {
-        if (spec instanceof Grouped level && level.filtering != null && picksTopTerms(spec)) {
+        if (keptRows == null && spec instanceof Grouped level && level.filtering != null && picksTopTerms(spec)) {
             filteredValueCounts(level, q, levelInner(List.of(level), 0, q.from(), q.where(), "", true));
         }
     }
@@ -10637,15 +10665,14 @@ public class InfinoAggregationProcessor {
         return spec instanceof Grouped level
             && level.child == null
             && level.hits.isEmpty()
-            && level.filtering == null
             && picksTopTerms(level)
             && readsValueCounts(level, q);
     }
 
     /**
      * The request's total and a filtered terms level's groups over the whole
-     * table, read from its column's value counts and kept by stock's own
-     * include/exclude filter here, rather than by a statement that tests the
+     * table, read from its column's value counts and kept by the level's
+     * include/exclude here, rather than by a statement that tests the
      * pattern on every row: the engine counts a keyword column's values from
      * its term index, so only the column's distinct values cross. The groups
      * kept are read ahead for the level to pick its buckets from
@@ -10673,7 +10700,7 @@ public class InfinoAggregationProcessor {
         if (counts == null) {
             return null;
         }
-        IncludeExclude.StringFilter keep = level.filtering.filter().strings();
+        Predicate<Object> keep = level.filtering.filter().keeps();
         long total = 0;
         long keyedTotal = 0;
         List<Map<String, Object>> kept = new ArrayList<>();
@@ -10681,7 +10708,7 @@ public class InfinoAggregationProcessor {
             long count = asLong(row.get(InfinoNative.VALUE_COUNT));
             total += count;
             Object key = row.get(column);
-            if (key != null && keep.accept(new BytesRef(key.toString()))) {
+            if (key != null && keep.test(key)) {
                 Map<String, Object> group = new HashMap<>();
                 group.put("k0", key);
                 group.put("doc_count", count);
@@ -10772,10 +10799,11 @@ public class InfinoAggregationProcessor {
      * Whether a top terms level's groups are the table's value counts: a
      * request that does not filter the table, over a column no document gives
      * several values (the counts are the column's own, not its list's), a
-     * missing value standing in or not, with no metrics.
+     * missing value standing in or not, with no metrics and no include/exclude.
      */
     private static boolean readsValueCounts(Grouped level, Translation q) {
-        return q.principal() == null
+        return level.filtering == null
+            && q.principal() == null
             && InfinoQueryTranslator.ALL.equals(q.where())
             && countedKey(level.source) != null
             && !level.source.multi()
@@ -10784,7 +10812,7 @@ public class InfinoAggregationProcessor {
 
     /** The column whose value counts are {@code source}'s, and what stands in for a missing value; null for any other source. */
     private static WalkedKey countedKey(Source source) {
-        return source.column() == null ? source.withStandIn() : new WalkedKey(source.column(), null);
+        return source.column() == null ? source.rowKey() : new WalkedKey(source.column(), null);
     }
 
     /**
