@@ -771,6 +771,7 @@ public class InfinoRegistryTests extends OpenSearchTestCase {
             InfinoRegistry.record(md);
             assertEquals(1, bridge.appended.size());
             assertEquals(2, bridge.declarations.get());
+            assertEquals(InfinoRegistry.TABLE_MAPPING, bridge.declaredFrom);
         } finally {
             InfinoRegistry.forget("declared_late");
             unbind(clusterService, threadPool);
@@ -897,6 +898,8 @@ public class InfinoRegistryTests extends OpenSearchTestCase {
         volatile int deleteRc;
         final AtomicInteger declarations = new AtomicInteger();
         private volatile boolean declared;
+        /** The mapping the last declaration gave. */
+        volatile Object declaredFrom;
         volatile Runnable onAppend = () -> {};
         /** The source of every row appended, in order. */
         final List<String> appended = new CopyOnWriteArrayList<>();
@@ -924,6 +927,7 @@ public class InfinoRegistryTests extends OpenSearchTestCase {
                     return new Memory(1);
                 case "infino_ensure_table":
                     declarations.incrementAndGet();
+                    declaredFrom = args[2];
                     if (declareFailing) {
                         return string("{\"error\":\"the service is down\"}");
                     }

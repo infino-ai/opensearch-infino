@@ -90,6 +90,13 @@ final class InfinoRegistry {
 
     /** The registry table, in the same database as the indices' tables. */
     static final String TABLE = "os_index";
+    /**
+     * What the registry table is declared from: a row is read back by its id
+     * and source alone, so no field of it gets a column. With one for every
+     * path of every index's settings and mapping, the table would grow
+     * hundreds wide, and each row written would rewrite their statistics.
+     */
+    static final String TABLE_MAPPING = "{\"dynamic\":false}";
 
     /**
      * Index settings the cluster assigns at creation and refuses on a create
@@ -1203,7 +1210,7 @@ final class InfinoRegistry {
         }
         synchronized (declared) {
             if (!declared.get()) {
-                InfinoNative.ensureTable(TABLE, "{}");
+                InfinoNative.ensureTable(TABLE, TABLE_MAPPING);
                 declared.set(true);
             }
         }
