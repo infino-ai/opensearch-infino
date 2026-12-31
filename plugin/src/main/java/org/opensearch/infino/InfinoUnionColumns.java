@@ -75,6 +75,10 @@ final class InfinoUnionColumns extends AbstractMap<String, Column> {
             } else if (c != null && !InfinoAggregationProcessor.sameKind(first, c)) {
                 mixed = true;
             }
+            // In milliseconds only where every table's dates are.
+            if (c != null && InfinoAggregationProcessor.heldInMillis(first) && !InfinoAggregationProcessor.heldInMillis(c)) {
+                first = first.readAs(null);
+            }
         }
         // The relation has one column per name. A key one table lacks while
         // that table holds its column under another key (user.keyword where

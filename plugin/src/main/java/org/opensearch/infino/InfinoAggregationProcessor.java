@@ -2625,7 +2625,7 @@ public class InfinoAggregationProcessor {
                 values,
                 null,
                 null,
-                list == null && c.readAs() != null && c.readAs().inMillis()
+                list == null && heldInMillis(c)
             );
         }
 
@@ -6808,7 +6808,7 @@ public class InfinoAggregationProcessor {
      * field that is the column itself, an integer or a date, with no hard bounds, child level,
      * top hits or missing value, over the plain table, whose metrics are
      * value counts of a column, or sums, averages, minimums, maximums or stats
-     * of an integer column. A date is keyed by stock's own {@link Rounding}.
+     * of an integer or date column. A date is keyed by stock's own {@link Rounding}.
      * Null, and the statement reads the groups, for any other histogram, when {@link #walkedRows} leaves the rows unread, or when
      * {@link #histogramOfRows} cannot answer as the statement would.
      */
@@ -6978,7 +6978,7 @@ public class InfinoAggregationProcessor {
     /**
      * The metrics of {@code level} as {@link #groupsOfRows} computes them
      * from rows: value counts of a column that is not a string, or sums,
-     * averages, minimums, maximums or stats of an integer column, or the
+     * averages, minimums, maximums or stats of an integer or date column, or the
      * cardinality of an integer, string or boolean column, each read as the
      * column is.
      * Null when the level has any other.
@@ -6990,7 +6990,7 @@ public class InfinoAggregationProcessor {
     private static List<WalkedMetric> walkedMetrics(List<Metric> planned) {
         List<WalkedMetric> metrics = new ArrayList<>();
         for (Metric m : planned) {
-            if (m.source == null || !rowComputed(m.kind, m.source.type()) || m.hdr() || !plainColumn(m.source)) {
+            if (m.source == null || !rowComputed(m.kind, m.source.type(), m.source.inMillis()) || m.hdr() || !plainColumn(m.source)) {
                 return null;
             }
             metrics.add(new WalkedMetric(m.kind, m.alias, m.source.column()));
@@ -7006,6 +7006,11 @@ public class InfinoAggregationProcessor {
         if (matched != null && matched <= mostRows && readsTable(plan) && where.equals(plan.query().where())) {
             return true;
         }
+        return smallTable();
+    }
+
+    /** Whether the whole table holds few enough rows to read. */
+    private boolean smallTable() {
         if (walkable == null) {
             Long tableRows = InfinoNative.countFromIndex(table, InfinoQueryTranslator.ALL);
             walkable = tableRows != null && tableRows <= mostRows;
@@ -7400,7 +7405,7 @@ public class InfinoAggregationProcessor {
                 typed = (type == SqlType.INT || type == SqlType.STRING || type == SqlType.BOOL)
                     && (list == null || v.missing() == null && top && b.getSubAggregations().isEmpty());
             } else {
-                typed = list == null && (histogram ? type == SqlType.DATE || type == SqlType.INT && !dates : rowComputed(kind, type));
+                typed = list == null && (histogram ? type == SqlType.DATE || type == SqlType.INT && !dates : rowComputed(kind, type, heldInMillis(c)));
             }
             if (!typed || c.masked()) {
                 return false;
@@ -7454,10 +7459,16 @@ public class InfinoAggregationProcessor {
         MetricKind.CARDINALITY
     );
 
-    /** Whether a metric of {@code kind} over a column of {@code type} is computed from rows as a statement computes it. */
-    private static boolean rowComputed(MetricKind kind, SqlType type) {
+    /** Whether the table is known to hold {@code c}'s dates in milliseconds. */
+    static boolean heldInMillis(Column c) {
+        return c.readAs() != null && c.readAs().inMillis();
+    }
+
+    /** Whether a metric of {@code kind} over a column of {@code type}, dates known to be {@code inMillis} or not, is computed from rows as a statement computes it. */
+    private static boolean rowComputed(MetricKind kind, SqlType type, boolean inMillis) {
         return switch (kind) {
-            case SUM, AVG, MIN, MAX, STATS -> type == SqlType.INT;
+            // A sum rounds a finer date before 1970 down in a statement, and up from the rows read.
+            case SUM, AVG, MIN, MAX, STATS -> type == SqlType.INT || type == SqlType.DATE && inMillis;
             // A string would be read whole only to be counted.
             case VALUE_COUNT -> type != SqlType.STRING;
             case CARDINALITY -> type == SqlType.INT || type == SqlType.STRING || type == SqlType.BOOL;
@@ -7955,8 +7966,8 @@ public class InfinoAggregationProcessor {
 
     /**
      * The figures of {@code metrics} over every row of {@code from}, as one
-     * statement's row gives them, computed from the rows the search read
-     * already of one table, or from the values ({@link #distinctOfValues}) or
+     * statement's row gives them, computed from the rows of one table
+     * ({@link #walkedRows}), or from the values ({@link #distinctOfValues}) or
      * the rows of each of several. Null when neither gives them.
      */
     private Map<String, Object> walkedFigures(List<Metric> metrics, String from, String where) {
@@ -7976,10 +7987,16 @@ public class InfinoAggregationProcessor {
             }
             return figures;
         }
-        if (walked == null || table == null || !from.equals(InfinoQueryTranslator.quoteIdent(table)) || !keptRowsHold(List.of(), where, walked)) {
+        // Uncounted, the statement counts the rows too.
+        if (walked == null || table == null || matched == null || !from.equals(InfinoQueryTranslator.quoteIdent(table))) {
             return null;
         }
-        return figuresOfRows(keptRows.rows(), walked);
+        // Of a larger table, one row of figures costs less than the rows kept, unless they are read already.
+        if (!keptRowsHold(List.of(), where, walked) && !(mayWalk(where) && smallTable())) {
+            return null;
+        }
+        List<Map<String, Object>> rows = walkedRows(List.of(), where, walked);
+        return rows == null ? null : figuresOfRows(rows, walked);
     }
 
     /**

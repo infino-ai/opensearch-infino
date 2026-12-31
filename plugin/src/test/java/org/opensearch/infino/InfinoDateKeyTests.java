@@ -69,6 +69,16 @@ public class InfinoDateKeyTests extends OpenSearchTestCase {
         }
     }
 
+    /** Dates of several tables are in milliseconds only where every table's are, whichever comes first. */
+    public void testTablesReadAsOneAreInMillisecondsOnlyWhereEachIs() {
+        Column millis = new Column("ts", "ts", false, false).readAs(new InfinoNative.ReadAs("Timestamp(ms, \"UTC\")", "Timestamp(ms, \"UTC\")"));
+        Column micros = millis.readAs(new InfinoNative.ReadAs("Timestamp(µs)", "Timestamp(µs)"));
+        for (List<Column> each : List.of(List.of(millis, millis), List.of(millis, micros), List.of(micros, millis), List.of(millis, millis, micros))) {
+            Column one = new InfinoUnionColumns(each.stream().map(c -> Map.of("ts", c)).toList()).get("ts");
+            assertEquals(each.toString(), !each.contains(micros), InfinoAggregationProcessor.heldInMillis(one));
+        }
+    }
+
     private static String hourKey(InfinoNative.ReadAs readAs) {
         Column ts = new Column("ts", "ts", false, false).readAs(readAs);
         InfinoAggregationProcessor.Source source = InfinoAggregationProcessor.Source.of(ts, Map.of("ts", ts), "t");
