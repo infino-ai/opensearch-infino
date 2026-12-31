@@ -85,10 +85,14 @@ public class InfinoUpdateActionFilter extends InfinoActionFilter {
             );
             return;
         }
+        // The bulk carries the update's refresh policy, which an item of one may not: the node
+        // that writes the index refuses such a bulk sent on to it.
+        WriteRequest.RefreshPolicy refresh = update.getRefreshPolicy();
         BulkRequest bulk = new BulkRequest().add(update)
-            .setRefreshPolicy(update.getRefreshPolicy())
+            .setRefreshPolicy(refresh)
             .timeout(update.timeout())
             .waitForActiveShards(update.waitForActiveShards());
+        update.setRefreshPolicy(WriteRequest.RefreshPolicy.NONE);
         ActionListener<BulkResponse> answer = ActionListener.wrap(response -> {
             BulkItemResponse item = response.getItems()[0];
             if (item.isFailed()) {
@@ -109,13 +113,11 @@ public class InfinoUpdateActionFilter extends InfinoActionFilter {
                 // The stock update reads the document's source from Lucene, which a
                 // shard-mode index keeps no copy of: as a one-item bulk, the bulk
                 // path sends it to the node holding its shard's primary, which
-                // merges it and writes it whole through the shard. The bulk carries
-                // the update's refresh policy (which a bulk's item may not), timeout
-                // and active-shard count.
-                update.setRefreshPolicy(WriteRequest.RefreshPolicy.NONE);
+                // merges it and writes it whole through the shard.
                 InfinoClient.bulk(bulk, answer);
                 return;
             }
+            update.setRefreshPolicy(refresh);
             chain.proceed(task, action, request, listener);
         });
     }
