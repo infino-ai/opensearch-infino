@@ -4017,7 +4017,9 @@ fn declare_table(
                         .map(|(f, field)| if f.range_end { field } else { &f.path })
                         .map(|path| path.strip_prefix(OWN_COLUMN_PREFIX).unwrap_or(path))
                         .collect();
-                    return Ok(json!({ "limit": format!("{ACCOUNT_FULL}: {why}"), "lacks": lacks, "kept": kept }));
+                    return Ok(
+                        json!({ "limit": format!("{ACCOUNT_FULL}: {why}"), "lacks": lacks, "kept": kept }),
+                    );
                 }
             }
             Ok(json!({ "created": false, "added": added, "kept": kept }))
