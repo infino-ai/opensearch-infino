@@ -20,6 +20,7 @@ import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.routing.RecoverySource;
 import org.opensearch.cluster.routing.ShardRouting;
 import org.opensearch.common.Randomness;
+import org.opensearch.common.lucene.Lucene;
 import org.opensearch.common.lucene.index.OpenSearchDirectoryReader;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.core.action.ActionListener;
@@ -46,6 +47,7 @@ import org.opensearch.index.seqno.RetentionLeases;
 import org.opensearch.index.seqno.SequenceNumbers;
 import org.opensearch.index.shard.RefreshListeners;
 import org.opensearch.index.shard.ShardPath;
+import org.opensearch.index.store.Store;
 import org.opensearch.index.translog.Translog;
 import org.opensearch.threadpool.Scheduler;
 import org.opensearch.threadpool.ThreadPool;
@@ -1224,6 +1226,11 @@ public class InfinoEngine extends InternalEngine {
         REBUILD_WALKED.remove(shard);
     }
 
+    /** Whether the last commit of the shard's store, its skeleton's, holds a document. */
+    private static boolean holdsDocuments(Store store) throws IOException {
+        return Lucene.getNumDocs(store.readLastCommittedSegmentsInfo()) > 0;
+    }
+
     /**
      * Whether {@code table} holds a row. A count that fails is tried again a
      * few times, and then fails the shard's start, so the cluster allocates
@@ -1447,7 +1454,13 @@ public class InfinoEngine extends InternalEngine {
             idLocks[i] = new Object();
         }
         try {
-            this.table = InfinoPlugin.tables().ensure(config.getIndexSettings().getIndexMetadata(), config.getShardId().id());
+            // A shard starts without what the account's row limit refuses its table: it holds no document
+            // that needs it, its first write once rows are deleted declares the table whole, and a start
+            // that failed instead would leave the shard unassigned after the space is freed.
+            this.table = InfinoPlugin.tables().forRead(config.getIndexSettings().getIndexMetadata(), config.getShardId().id());
+            if (InfinoNative.absent(table) && holdsDocuments(config.getStore())) {
+                throw new IllegalStateException("[infino] the shard holds documents, and its table " + table + " does not exist and cannot be created");
+            }
             // A primary starting from an empty store over a table that holds rows
             // has a skeleton that knows none of them: an index the registry
             // recreated, or a primary allocated empty after every copy was lost.
@@ -3556,6 +3569,11 @@ public class InfinoEngine extends InternalEngine {
         boolean lookedUpAnswered = lookedUp.isEmpty();
         String unavailable = null;
         try {
+            if (!ids.isEmpty() && InfinoNative.absent(table)) {
+                // Nothing says a table that did not exist when it was last asked for still does not:
+                // declared now, so the lookup below reads the table itself.
+                declare.run();
+            }
             // An id this node has no record of may be a row another node wrote:
             // a replayed operation, after a takeover, of a write that node
             // committed. The table's latest commit says, so the write replaces
@@ -4463,6 +4481,10 @@ public class InfinoEngine extends InternalEngine {
      * the call in flight at the cap can run past it by that much.
      */
     private void fillTable(long to) throws IOException {
+        if (InfinoNative.absent(table)) {
+            // The primary this copy takes over from may have created the table since this engine opened.
+            InfinoPlugin.tables().forRead(config().getIndexSettings().getIndexMetadata(), config().getShardId().id());
+        }
         long retained = getMinRetainedSeqNo();
         RetentionLease lease = tableLease();
         long from;
