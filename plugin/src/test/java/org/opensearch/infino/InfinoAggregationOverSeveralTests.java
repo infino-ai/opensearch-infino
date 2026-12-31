@@ -49,6 +49,7 @@ import org.opensearch.search.aggregations.bucket.histogram.DateHistogramInterval
 import org.opensearch.search.aggregations.bucket.histogram.DoubleBounds;
 import org.opensearch.search.aggregations.bucket.histogram.Histogram;
 import org.opensearch.search.aggregations.bucket.histogram.LongBounds;
+import org.opensearch.search.aggregations.bucket.terms.IncludeExclude;
 import org.opensearch.search.aggregations.bucket.terms.Terms;
 import org.opensearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.Cardinality;
@@ -298,6 +299,18 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
                         p.missing(randomFrom("none", "p1"));
                         c.missing(randomFrom("10.0.0.99", "10.0.0.3"));
                         n.missing(randomFrom(-9, 3));
+                    }
+                    if (randomBoolean()) {
+                        p.includeExclude(randomFrom(
+                            new IncludeExclude("p[0-4]", randomBoolean() ? null : "p2"),
+                            new IncludeExclude(new String[] { "p0", "p1", "p2", "absent" }, randomBoolean() ? null : new String[] { "p2" })
+                        ));
+                    }
+                    if (randomBoolean()) {
+                        c.includeExclude(new IncludeExclude(new String[] { "10.0.0.3", "::ffff:10.0.0.4", "10.0.0.5", "10.0.0.99" }, null));
+                    }
+                    if (randomBoolean()) {
+                        n.includeExclude(new IncludeExclude(randomBoolean() ? null : new long[] { -5, 0, 3, 4 }, new long[] { 4, -9 }));
                     }
                     AggregationBuilder agg = p.subAggregation(AggregationBuilders.cardinality("dc").field("c"))
                         .subAggregation(AggregationBuilders.cardinality("dn").field("n"))

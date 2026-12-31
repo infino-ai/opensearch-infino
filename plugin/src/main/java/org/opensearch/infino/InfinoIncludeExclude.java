@@ -4,6 +4,7 @@
 
 package org.opensearch.infino;
 
+import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.automaton.Automata;
 import org.apache.lucene.util.automaton.Automaton;
 import org.apache.lucene.util.automaton.Operations;
@@ -18,10 +19,12 @@ import org.opensearch.search.aggregations.bucket.terms.IncludeExclude;
 
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.function.UnaryOperator;
 
 import static org.opensearch.infino.InfinoQueryTranslator.literal;
@@ -97,11 +100,11 @@ final class InfinoIncludeExclude {
      * What a terms level's include/exclude makes of its key. {@code test} is a
      * SQL predicate over a key expression, true where the key is kept; null
      * when every key is kept, so the level reads as one with no
-     * include/exclude. {@code strings} is stock's own filter over a keyword
-     * key's bytes, for keys read outside a statement; null for keys of other
-     * types.
+     * include/exclude. {@code keeps} is the same test of a key's value as a row
+     * gives it, for keys read outside a statement; null for a double, which a
+     * column may keep in another width.
      */
-    record KeyFilter(UnaryOperator<String> test, IncludeExclude.StringFilter strings) {
+    record KeyFilter(UnaryOperator<String> test, Predicate<Object> keeps) {
         /** Every key kept: no test at all. */
         static final KeyFilter ALL = new KeyFilter(null, null);
     }
@@ -145,9 +148,12 @@ final class InfinoIncludeExclude {
         }
         UnaryOperator<String> inTest = in == null ? null : valueTest(agg, in, type);
         UnaryOperator<String> outTest = out == null ? null : valueTest(agg, out, type);
-        IncludeExclude.StringFilter strings = type == KeyType.KEYWORD
-            ? new IncludeExclude(texts(in), texts(out)).convertToStringFilter(DocValueFormat.RAW)
-            : null;
+        Set<Object> included = in == null || type == KeyType.DOUBLE ? null : keysOf(in, type);
+        Set<Object> excluded = out == null || type == KeyType.DOUBLE ? Set.of() : keysOf(out, type);
+        Predicate<Object> keeps = type == KeyType.DOUBLE ? null : value -> {
+            Object key = value instanceof Integer i ? (Object) i.longValue() : value;
+            return (included == null || included.contains(key)) && !excluded.contains(key);
+        };
         return new KeyFilter(key -> {
             List<String> ands = new ArrayList<>();
             if (inTest != null) {
@@ -157,19 +163,28 @@ final class InfinoIncludeExclude {
                 ands.add("NOT " + outTest.apply(key));
             }
             return "(" + String.join(" AND ", ands) + ")";
-        }, strings);
+        }, keeps);
     }
 
-    /** {@code values} as text, as stock reads an include or exclude value; null for none. */
-    private static String[] texts(List<?> values) {
-        if (values == null) {
-            return null;
+    /** The keys of {@code type} that {@code values} name, whole numbers as longs. */
+    private static Set<Object> keysOf(List<?> values, KeyType type) {
+        Set<Object> keys = new HashSet<>();
+        for (Object value : values) {
+            String text = String.valueOf(value);
+            keys.add(switch (type) {
+                case KEYWORD -> text;
+                case IP -> spelling(text);
+                case LONG -> parseLong(text);
+                case BOOLEAN -> parseBoolean(text);
+                default -> throw new IllegalStateException("no keys of " + type);
+            });
         }
-        String[] out = new String[values.size()];
-        for (int i = 0; i < out.length; i++) {
-            out[i] = String.valueOf(values.get(i));
-        }
-        return out;
+        return keys;
+    }
+
+    /** The address {@code text} writes, in the one spelling its column keeps. */
+    private static String spelling(String text) {
+        return NetworkAddress.format(InetAddresses.forString(text));
     }
 
     /**
@@ -222,7 +237,7 @@ final class InfinoIncludeExclude {
                 ands.add("NOT regexp_like(" + key + ", " + literal(exc) + ")");
             }
             return "(" + String.join(" AND ", ands) + ")";
-        }, strings);
+        }, key -> strings.accept(new BytesRef(key.toString())));
     }
 
     /**
@@ -363,7 +378,7 @@ final class InfinoIncludeExclude {
             // (InfinoIp#canonical), so an address is that spelling, as a term on the field reads it.
             Set<String> spellings = new LinkedHashSet<>();
             for (String text : texts) {
-                spellings.add(literal(NetworkAddress.format(InetAddresses.forString(text))));
+                spellings.add(literal(spelling(text)));
             }
             String list = String.join(", ", spellings);
             return key -> key + " IN (" + list + ")";
