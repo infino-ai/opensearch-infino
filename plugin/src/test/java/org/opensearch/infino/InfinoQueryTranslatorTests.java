@@ -5607,23 +5607,15 @@ public class InfinoQueryTranslatorTests extends OpenSearchTestCase {
             typedWhere(QueryBuilders.termsQuery("ip", List.of("10.0.0.0/8", "192.168.1.9")))
         );
         assertEquals("\"ip\" = '10.0.0.1'", typedWhere(QueryBuilders.termQuery("ip", "10.0.0.1")));
-        String key = InfinoIp.key("\"ip\"");
+        // An IPv6 block is a pattern of its addresses' text, its host bits ignored (InfinoIpOrderTests has what each matches).
+        for (String block : List.of("2001:db8::/32", "2001:6f8::2/16", "::/8", "::/0", "2001:db8::/96")) {
+            assertEquals("regexp_like(\"ip\", '" + InfinoIp.blockPattern(block) + "')", typedWhere(QueryBuilders.termQuery("ip", block)));
+        }
+        assertEquals(InfinoIp.blockPattern("2001::/16"), InfinoIp.blockPattern("2001:6f8::2/16"));
+        // One too narrow for a pattern is a range of keys.
         assertEquals(
-            "(" + key + " BETWEEN '20010db8000000000000000000000000' AND '20010db8ffffffffffffffffffffffff')",
-            typedWhere(QueryBuilders.termQuery("ip", "2001:db8::/32"))
-        );
-        // The host bits are ignored, and a block over the IPv4-mapped range covers IPv4 addresses.
-        assertEquals(
-            "(" + key + " BETWEEN '20010000000000000000000000000000' AND '2001ffffffffffffffffffffffffffff')",
-            typedWhere(QueryBuilders.termQuery("ip", "2001:6f8::2/16"))
-        );
-        assertEquals(
-            "(" + key + " BETWEEN '" + "0".repeat(32) + "' AND '00" + "f".repeat(30) + "')",
-            typedWhere(QueryBuilders.termQuery("ip", "::/8"))
-        );
-        assertEquals(
-            "(" + key + " BETWEEN '00000000000000000000000000000000' AND 'ffffffffffffffffffffffffffffffff')",
-            typedWhere(QueryBuilders.termQuery("ip", "::/0"))
+            "(" + InfinoIp.key("\"ip\"") + " BETWEEN '20010db8000000000000000000000000' AND '20010db800000000000000000000ffff')",
+            typedWhere(QueryBuilders.termQuery("ip", "2001:db8::/112"))
         );
         expectThrows(IllegalArgumentException.class, () -> typedWhere(QueryBuilders.termQuery("ip", "10.0.0.0/33")));
         // On a keyword field the text is the value.

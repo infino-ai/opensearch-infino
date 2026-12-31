@@ -97,7 +97,7 @@ final class InfinoRowReads {
             List<Read> all = new ArrayList<>();
             for (AggregationBuilder b : builders) {
                 Set<String> columns = new LinkedHashSet<>();
-                boolean whole = InfinoAggregationProcessor.rowComputed(b, plan, columns, true);
+                boolean whole = InfinoAggregationProcessor.rowComputed(b, plan, columns);
                 all.add(new Read(b, whole, columns));
             }
             return all;
