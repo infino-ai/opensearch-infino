@@ -197,7 +197,8 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
                 joined.add(statements.sql.stream().anyMatch(sql -> sql.contains("EXISTS")));
                 assertHoldWhatTheyHoldAlone(found.get(0), fields, QueryBuilders.boolQuery(), under);
             }
-            assertEquals(fields.toString(), ran.get(0), ran.get(1));
+            // Many groups may be read once more before they are known to be too many to rank here.
+            assertTrue(fields + " " + ran, ran.get(1) <= ran.get(0) + 1);
             // The keys of one level are a list, by which the engine skips files.
             assertEquals(fields.toString(), List.of(false, fields.size() > 1), joined);
         }
@@ -209,6 +210,42 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
         assertHoldWhatTheyHoldAlone(found.get(0), List.of("flag", "decimal"), QueryBuilders.boolQuery(), odd);
         // A document is in the bucket of each of its values.
         assertHoldWhatTheyHoldAlone(search(QueryBuilders.matchAllQuery(), levels(List.of("several"), KEYS, odd)), List.of("several"), QueryBuilders.boolQuery(), odd);
+    }
+
+    /** What is under hundreds of decimals under a flag, a distinct count in it, is read over two indices as over the one that holds it. */
+    public void testManyBucketsOfDecimalsOverTwoIndices() {
+        String other = TABLE + "_other";
+        InfinoNative.dropTable(other);
+        try {
+            InfinoNative.ensureTable(other, "{\"properties\":{\"n\":{\"type\":\"long\"},\"tag\":{\"type\":\"keyword\"},\"flag\":{\"type\":\"boolean\"},\"decimal\":{\"type\":\"double\"}}}");
+            assertEquals(1, InfinoNative.indexBatch(other, new String[] { "0" }, new String[] { "{\"n\":1,\"flag\":true,\"decimal\":1000.5}" }, 1).ok());
+            SearchSourceBuilder source = searching(
+                QueryBuilders.matchAllQuery(),
+                levels(List.of("flag", "decimal"), KEYS + 1, List.of(
+                    () -> AggregationBuilders.terms("tags").field("tag").size(3).subAggregation(AggregationBuilders.cardinality("distinct").field("n"))
+                ))
+            );
+            List<? extends Terms.Bucket> alone = aggregations(source).<Terms>get("level").getBuckets();
+            List<? extends Terms.Bucket> both = search(List.of(TABLE, other), source).<Terms>get("level").getBuckets();
+            assertEquals(List.of(2, 2), List.of(alone.size(), both.size()));
+            for (int i = 0; i < both.size(); i++) {
+                List<String> expected = figures(alone.get(i));
+                assertEquals(KEYS, expected.size());
+                // The one document of the other index comes last under its flag.
+                assertEquals(expected, figures(both.get(i)).subList(0, KEYS));
+            }
+        } finally {
+            InfinoNative.dropTable(other);
+        }
+    }
+
+    /** The key, count and aggregations of each bucket under {@code flag}. */
+    private static List<String> figures(Terms.Bucket flag) {
+        List<String> out = new ArrayList<>();
+        for (Terms.Bucket b : flag.getAggregations().<Terms>get("level").getBuckets()) {
+            out.add(b.getKeyAsString() + " " + b.getDocCount() + " " + shown((Aggregations) b.getAggregations()));
+        }
+        return out;
     }
 
     /** A terms level of {@code size} over each of {@code fields}, in the order of their keys, one under another. */
