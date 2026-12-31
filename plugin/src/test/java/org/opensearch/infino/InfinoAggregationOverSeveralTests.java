@@ -990,7 +990,8 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
                 List<String> statements = statementsOf(
                     () -> InfinoSearch.search(List.of(a, b), tables::get, i -> InfinoAccess.NONE, source, null, null, null, true, null, System.nanoTime())
                 );
-                assertTrue(agg + " " + statements, statements.stream().noneMatch(sql -> sql.contains("LIMIT " + (InfinoAggregationProcessor.MAX_WALKED_ROWS + 1))));
+                // A level's groups are read up to the same limit as rows are.
+                assertTrue(agg + " " + statements, statements.stream().noneMatch(sql -> readsRows(sql) && !sql.contains(" GROUP BY ")));
             }
         }
     }

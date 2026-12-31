@@ -9024,7 +9024,7 @@ public class InfinoAggregationProcessor {
                 rows = level.terms ? walkedNestedTerms(chain, i, from, where, restriction, kept) : walkedHistogram(chain, i, from, where, restriction, kept);
             }
             if (rows == null && i > 0 && level.terms && !dropsUnderMinimum) {
-                rows = pickNestedTerms(level, i, inner.get(), kept, mostBuckets(chain, kept, i));
+                rows = pickNestedTerms(chain, i, inner.get(), groupsRead(chain, i, from, where), kept, mostBuckets(chain, kept, i));
             }
             if (rows == null) {
                 if (dropsUnderMinimum && !minimumLast) {
@@ -9295,6 +9295,14 @@ public class InfinoAggregationProcessor {
         return chain;
     }
 
+    /**
+     * What {@link #MANY_GROUPS} remembers the groups of level {@code i} by: its keys and its condition
+     * without the values, so a search that differs in those alone is not read in vain again.
+     */
+    private static int groupsRead(List<Grouped> chain, int i, String from, String where) {
+        return Objects.hash(from, levelKeyCols(chain, i), LITERAL.matcher(where).replaceAll("?"));
+    }
+
     /** The buckets of every level of a chain, and the rows its statement grouped, those missing a key too. */
     private record LevelsTogether(List<List<Map<String, Object>>> levels, long rows) {}
 
@@ -9326,8 +9334,7 @@ public class InfinoAggregationProcessor {
                 return null;
             }
         }
-        // By its keys and its condition without the values, so a search that differs in those alone is not read in vain again.
-        int read = Objects.hash(from, levelKeyCols(chain, last), LITERAL.matcher(where).replaceAll("?"));
+        int read = groupsRead(chain, last, from, where);
         if (MANY_GROUPS.get(read) != null) {
             return null;
         }
@@ -10884,18 +10891,27 @@ public class InfinoAggregationProcessor {
      * their bare GROUP BY and ranked here under each of {@code kept}, so the engine plans no window
      * statement, whose order by an address alone is an expression of hundreds of terms. Null, for the
      * window statement to answer, for a key or an order not ranked here, for more than
-     * {@link #MAX_WALKED_ROWS} groups, and for more than {@code most} buckets.
+     * {@link #MAX_WALKED_ROWS} groups, remembered under {@code read} ({@link #groupsRead}) by this
+     * or by {@link #levelsTogether}, and for more than {@code most} buckets.
      */
-    private static List<Map<String, Object>> pickNestedTerms(Grouped level, int i, String inner, List<List<Object>> kept, long most) {
+    private static List<Map<String, Object>> pickNestedTerms(
+        List<Grouped> chain,
+        int i,
+        String inner,
+        int read,
+        List<List<Object>> kept,
+        long most
+    ) {
+        Grouped level = chain.get(i);
         if (!WALKED_TERMS_KEYS.contains(level.keyKind)
             || kept.size() > MAX_WALKED_ROWS
             || sortTermsOf(level.orderTemplate, level.metrics) == null
-            || MANY_GROUPS.get(inner.hashCode()) != null) {
+            || MANY_GROUPS.get(read) != null) {
             return null;
         }
         List<Map<String, Object>> groups = sqlRows(inner + " LIMIT " + (MAX_WALKED_ROWS + 1));
         if (groups.size() > MAX_WALKED_ROWS) {
-            MANY_GROUPS.put(inner.hashCode(), Boolean.TRUE);
+            MANY_GROUPS.put(read, Boolean.TRUE);
             return null;
         }
         List<Map<String, Object>> rows = levelOfGroups(level, i, groups, kept, true);
