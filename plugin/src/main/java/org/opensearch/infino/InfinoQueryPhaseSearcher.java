@@ -316,7 +316,7 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
     /** Whether translating the search for this shard reads the clock: its query, sorts, filters and aggregations. */
     private static boolean readsClock(SearchContext context, InfinoQueryExt carried) {
         ShardId shardId = context.indexShard().shardId();
-        String table = InfinoPlugin.tables().ensure(context.indexShard().indexSettings().getIndexMetadata(), shardId.id());
+        String table = InfinoPlugin.tables().forRead(context.indexShard().indexSettings().getIndexMetadata(), shardId.id());
         InfinoAccess access = InfinoAccess.searching(shardId.getIndexName());
         SearchSourceBuilder source = carried.source();
         long now = context.request().nowInMillis();
@@ -346,7 +346,7 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
         }
         ShardId shardId = context.indexShard().shardId();
         Index index = shardId.getIndex();
-        String table = InfinoPlugin.tables().ensure(context.indexShard().indexSettings().getIndexMetadata(), shardId.id());
+        String table = InfinoPlugin.tables().forRead(context.indexShard().indexSettings().getIndexMetadata(), shardId.id());
         ScrollContext scroll = context.scrollContext();
         // A search that returns hits names skeleton documents; one that returns
         // none (a count, an aggregation) reads the table alone.

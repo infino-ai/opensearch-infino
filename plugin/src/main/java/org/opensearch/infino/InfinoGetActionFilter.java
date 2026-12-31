@@ -173,7 +173,7 @@ public class InfinoGetActionFilter implements ActionFilter {
             // document rule it is looked up through the rule, and its source is
             // cut to the fields the user may read.
             InfinoAccess access = InfinoAccess.reading(index.getIndex().getName(), "get");
-            String table = tables.ensureForDocument(index, get.id(), get.routing());
+            String table = tables.documentForRead(index, get.id(), get.routing());
             if (get.refresh() && waits == 0) {
                 refresh(index, table);
             }

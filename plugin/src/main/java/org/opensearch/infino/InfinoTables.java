@@ -148,6 +148,30 @@ public final class InfinoTables {
         }
     }
 
+    /**
+     * The row limit's last refusal ({@code why}) of a declaration a read made
+     * of a table, sent at {@code sent} ({@link System#nanoTime}) over the
+     * {@code over}-th connection, and the index versions it was made from.
+     */
+    private record Refused(String uuid, long version, long settingsVersion, long sent, long over, InfinoNative.InfinoException why) {
+        /**
+         * Whether the refusal answers a read of {@code md} that asked at
+         * {@code asked}: the call was sent after, so the read would be told no
+         * later news by a call of its own. Reads that arrive while one asks
+         * then share the next answer, rather than each calling in turn.
+         */
+        boolean answers(IndexMetadata md, long asked, long over) {
+            return sent - asked >= 0
+                && this.over == over
+                && md.getIndexUUID().equals(uuid)
+                && md.getMappingVersion() == version
+                && md.getSettingsVersion() == settingsVersion;
+        }
+    }
+
+    /** By table, until it is declared or gone; read and written under the table's lock ({@link #declaringLock}). */
+    private final Map<String, Refused> refusedForReads = new ConcurrentHashMap<>();
+
     /** The connection {@link #declared} was filled over, as {@link InfinoNative#opens} counts them. */
     private volatile long declaredOver = -1;
 
@@ -199,11 +223,33 @@ public final class InfinoTables {
         return declare(shardTable(InfinoNative.tableFor(md.getIndex(), md.getSettings()), shard, md.getSettings()), md);
     }
 
-    /** Every table holding the index's rows, each declared as {@link #ensure(IndexMetadata, int)} declares it: one per shard in shard mode, else the one. */
-    public List<String> ensureAll(IndexMetadata md) {
+    /**
+     * {@link #ensure(IndexMetadata)} for a read. The hosted service refuses
+     * to create a table, or to add columns to one, for an account that stores
+     * as many rows as it may; a read adds nothing, so it goes on without
+     * them: a table that does not exist is read as an empty index, and a
+     * field the table has no column for as one no document has a value of
+     * ({@link InfinoNative#readWithout}). No row is missed so, since the
+     * service refuses the rows that would need them too. Every other refusal
+     * still fails the read: a key without the right to the call, say, tells
+     * nothing of what the table holds. The table is not taken as declared:
+     * each such read asks again, so the first one after another node creates
+     * the table, or after rows are deleted, reads it whole.
+     */
+    public String forRead(IndexMetadata md) {
+        return declareForRead(InfinoNative.tableFor(md.getIndex(), md.getSettings()), md);
+    }
+
+    /** {@link #forRead(IndexMetadata)} of the table holding one shard's rows. */
+    public String forRead(IndexMetadata md, int shard) {
+        return declareForRead(shardTable(InfinoNative.tableFor(md.getIndex(), md.getSettings()), shard, md.getSettings()), md);
+    }
+
+    /** Every table holding the index's rows, each as {@link #forRead(IndexMetadata, int)} gives it: one per shard in shard mode, else the one. */
+    public List<String> allForRead(IndexMetadata md) {
         List<String> out = new ArrayList<>();
         for (String table : tablesOf(md)) {
-            out.add(declare(table, md));
+            out.add(declareForRead(table, md));
         }
         return out;
     }
@@ -441,6 +487,14 @@ public final class InfinoTables {
         return ensure(md, OperationRouting.generateShardId(md, id, routing));
     }
 
+    /** {@link #forRead(IndexMetadata)} of the table {@link #ensureForDocument} names. */
+    public String documentForRead(IndexMetadata md, String id, String routing) {
+        if (oneTable(md.getSettings())) {
+            return forRead(md);
+        }
+        return forRead(md, OperationRouting.generateShardId(md, id, routing));
+    }
+
     /** The name of one shard's table, from the index's table name and settings. */
     static String shardTable(String indexTable, int shard, Settings indexSettings) {
         return oneTable(indexSettings) ? indexTable : indexTable + SHARD_SUFFIX + shard;
@@ -451,7 +505,29 @@ public final class InfinoTables {
         return !InfinoPlugin.inShardMode(indexSettings) || IndexMetadata.INDEX_NUMBER_OF_SHARDS_SETTING.get(indexSettings) == 1;
     }
 
+    private String declareForRead(String table, IndexMetadata md) {
+        try {
+            return declare(table, md, true);
+        } catch (InfinoNative.InfinoException e) {
+            if (e.lacking() == null) {
+                throw e;
+            }
+            return table;
+        }
+    }
+
     private String declare(String table, IndexMetadata md) {
+        return declare(table, md, false);
+    }
+
+    /**
+     * {@link #ensure} of {@code table}. A refusal for the account's row limit
+     * is thrown with what the table lacks ({@link
+     * InfinoNative.InfinoException#lacking}), once the table can be read
+     * without it when the caller is {@code reading}.
+     */
+    private String declare(String table, IndexMetadata md, boolean reading) {
+        long asked = System.nanoTime();
         noteUsed(table);
         Naming known = naming;
         claim(table, md, known == null ? Map.of() : known.byTable());
@@ -470,7 +546,23 @@ public final class InfinoTables {
             if (last != null && last.covers(md)) {
                 return table;
             }
-            InfinoNative.ensureTable(table, tableMapping(md), defaultBm25(md.getSettings()), InfinoPlugin.INFINO_ATTACHED.get(md.getSettings()));
+            Refused refused = reading ? refusedForReads.get(table) : null;
+            if (refused != null && refused.answers(md, asked, over)) {
+                throw refused.why();
+            }
+            String mapping = tableMapping(md);
+            boolean bm25 = defaultBm25(md.getSettings());
+            long sent = System.nanoTime();
+            try {
+                InfinoNative.ensureTable(table, mapping, bm25, InfinoPlugin.INFINO_ATTACHED.get(md.getSettings()));
+            } catch (InfinoNative.InfinoException e) {
+                if (reading && e.lacking() != null) {
+                    InfinoNative.readWithout(table, mapping, bm25, e.lacking());
+                    refusedForReads.put(table, new Refused(md.getIndexUUID(), version, md.getSettingsVersion(), sent, over, e));
+                }
+                throw e;
+            }
+            refusedForReads.remove(table);
             noteDeclared(table, md.getIndexUUID(), version, md.getSettingsVersion(), over);
             log.info("[infino] table {} declared from mapping version {} of {}", table, version, md.getIndex().getName());
         }
@@ -639,11 +731,12 @@ public final class InfinoTables {
     /** The table is gone; a later index under the same name declares afresh. */
     public void forget(String table) {
         declared.remove(table);
+        refusedForReads.remove(table);
         InfinoEngine.forgetMoved(table);
     }
 
     /** Whether anything is kept for {@code table}; for tests. */
     boolean keepsAnythingFor(String table) {
-        return declared.containsKey(table);
+        return declared.containsKey(table) || refusedForReads.containsKey(table);
     }
 }

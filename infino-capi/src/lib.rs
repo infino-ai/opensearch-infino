@@ -278,6 +278,13 @@ const INSTANCE_METADATA_WAIT: Duration = Duration::from_secs(2);
 const STATUS_MARKER: &str = "server returned ";
 /// Digits of an HTTP status code.
 const STATUS_DIGITS: usize = 3;
+/// The status the hosted service refuses a call with that the key or the
+/// account does not allow.
+const STATUS_FORBIDDEN: u16 = 403;
+/// What the hosted service says, beside a 403, of a call that adds rows,
+/// columns or tables to an account that stores as many rows as it may
+/// (see [`at_row_limit`]).
+const ROW_LIMIT_REACHED: &str = "row limit reached";
 /// The status of an error from a hosted service that could not be reached
 /// or did not answer in time: a later try may pass.
 const SERVICE_UNAVAILABLE: u16 = 503;
@@ -1551,6 +1558,13 @@ fn bridge_ref<'a>(h: *mut Bridge) -> Option<&'a Bridge> {
 fn status_in(message: &str) -> Option<u16> {
     let rest = message.split(STATUS_MARKER).nth(1)?;
     rest.get(..STATUS_DIGITS)?.parse().ok()
+}
+
+/// Whether the hosted service refused a call because the account stores as
+/// many rows as it may, and for nothing else: a key without the right to the
+/// call is a 403 too, and does not pass once rows are deleted.
+fn at_row_limit(message: &str) -> bool {
+    status_in(message) == Some(STATUS_FORBIDDEN) && message.contains(ROW_LIMIT_REACHED)
 }
 
 /// The error object every entry point answers with: the message, and the
@@ -3609,6 +3623,13 @@ impl Columns {
 /// and the answer names it under `kept` ([`keep_standard`]). A mapping no
 /// table is made from ([`REFUSED_ANALYSIS`]) is answered with the reason
 /// under `refused` when the table does not exist.
+///
+/// A table the hosted service does not create, or does not add columns to,
+/// because the account is at its row limit ([`at_row_limit`]) is answered
+/// with the service's message under `limit`, and with what the table is
+/// left without: `absent` when it does not exist, else the mapped fields it
+/// has no column for under `lacks`. A caller that writes takes it as the
+/// refusal it is; one that reads knows which values no row holds.
 fn ensure_table(
     bridge: &Bridge,
     name: &str,
@@ -3975,7 +3996,22 @@ fn declare_table(
                 // schema) from before the change; drop it either way. A read
                 // still in flight then keeps nothing ([`Bridge::kept_or_read`]).
                 bridge.forget(name);
-                applied.map_err(|e| e.to_string())?;
+                if let Err(e) = applied {
+                    let why = e.to_string();
+                    if !at_row_limit(&why) {
+                        return Err(why);
+                    }
+                    // As the mapping names them, a range field once for each of its ends.
+                    let lacks: Vec<&str> = mapped
+                        .iter()
+                        .filter(|f| schema.column_with_name(&f.path).is_none())
+                        .map(|f| (f, range_field::field_of(&f.path)))
+                        .filter(|(f, field)| !(f.range_end && refused.contains(field)))
+                        .map(|(f, field)| if f.range_end { field } else { &f.path })
+                        .map(|path| path.strip_prefix(OWN_COLUMN_PREFIX).unwrap_or(path))
+                        .collect();
+                    return Ok(json!({ "limit": why, "lacks": lacks, "kept": kept }));
+                }
             }
             Ok(json!({ "created": false, "added": added, "kept": kept }))
         }
@@ -4039,7 +4075,13 @@ fn declare_table(
                 .map(|_| json!({ "created": true, "added": mapped.len() }))
                 .or_else(|e| match e {
                     InfinoError::AlreadyExists(_) => Ok(json!({ "created": false, "added": 0 })),
-                    other => Err(other.to_string()),
+                    other => {
+                        let why = other.to_string();
+                        match at_row_limit(&why) {
+                            true => Ok(json!({ "limit": why, "absent": true })),
+                            false => Err(why),
+                        }
+                    }
                 })
         }
         Err(e) => Err(e.to_string()),
@@ -4075,7 +4117,9 @@ fn rows_hold_field(bridge: &Bridge, name: &str, path: &str) -> Result<bool, Stri
 }
 
 /// Create the table from an OpenSearch mapping, or add the mapped fields an
-/// existing table lacks. Returns `{"created":bool,"added":n}` or `{"error":..}`.
+/// existing table lacks. Returns `{"created":bool,"added":n}` or `{"error":..}`,
+/// or `{"limit":..}` when the account's row limit refused it (see
+/// [`ensure_table`]).
 #[no_mangle]
 pub unsafe extern "C" fn infino_ensure_table(
     h: *mut Bridge,
@@ -19864,6 +19908,9 @@ mod tests {
         stamps: Vec<Option<DataType>>,
         /// The ids of the rows that landed.
         landed: Vec<String>,
+        /// Why the service refuses (403) to create a table or change its
+        /// schema, if it does.
+        fixed: Option<&'static str>,
     }
 
     /// The schema document of a table of `logs` with the bridge's own
@@ -19890,10 +19937,12 @@ mod tests {
 
     /// A fake hosted service serving one table, `logs`, from `state`: it
     /// answers `list_tables`, a schema read (the Arrow schema, or the
-    /// document when asked for it), and an append, which it refuses as the
-    /// engine does when the batch carries a column in a type other than the
-    /// table's (or a row under [`REFUSED_ID`]), and keeps otherwise. A schema
-    /// read answers 429 while `state` says the service is busy. It counts
+    /// document when asked for it), a statement, which finds no row, and an
+    /// append, which it refuses as the engine does when the batch carries a
+    /// column in a type other than the table's (or a row under
+    /// [`REFUSED_ID`]), and keeps otherwise. A schema read answers 429 while
+    /// `state` says the service is busy. It refuses to create the table or
+    /// change its schema when `state` says why ([`Typed::fixed`]). It counts
     /// the appends and the reads of the document it is asked for. Returns
     /// the service's URI.
     fn fake_typed_service(state: Arc<Mutex<Typed>>) -> String {
@@ -19922,7 +19971,22 @@ mod tests {
                 }
                 let (status, answer): (u16, Vec<u8>) = match op.as_str() {
                     "list_tables" => (200, json!(["logs"]).to_string().into_bytes()),
+                    "create_table" | "schema"
+                        if s.fixed.is_some()
+                            && (op == "create_table" || asked["patch"].is_object()) =>
+                    {
+                        (STATUS_FORBIDDEN, s.fixed.unwrap_or_default().into())
+                    }
+                    // No row holds what a statement looks for.
+                    "query_sql" => {
+                        let mut ipc = Vec::new();
+                        StreamWriter::try_new(&mut ipc, &Schema::empty())
+                            .and_then(|mut w| w.finish())
+                            .unwrap();
+                        (200, ipc)
+                    }
                     "schema" if s.schema_busy => (TOO_MANY, b"slow down".to_vec()),
+                    "schema" if s.doc.is_none() => (STATUS_NOT_FOUND, Vec::new()),
                     "schema" => {
                         let doc = s.doc.clone().unwrap();
                         if asked["encoding"] == "document" {
@@ -20057,6 +20121,69 @@ mod tests {
             s.stamps
         );
         drop(s);
+        close(h);
+    }
+
+    /// What [`infino_ensure_table`] answers for `logs` with this mapping.
+    fn ensured(h: *mut Bridge, mapping: &str) -> Value {
+        let out = unsafe { infino_ensure_table(h, c("logs").as_ptr(), c(mapping).as_ptr()) };
+        serde_json::from_str(&take(out)).unwrap()
+    }
+
+    /// At the account's row limit the service refuses to create a table and
+    /// to add columns to one. The answer says so apart from an error, with
+    /// what the table is left without, so a search can read no value there;
+    /// any other 403 stays an error, since rows may hold values the key is
+    /// not shown.
+    #[test]
+    fn a_declaration_refused_at_the_row_limit_says_what_the_table_lacks() {
+        const LIMIT: &str =
+            "account row limit reached: 10 of 10 rows stored — delete rows to free space";
+        const MAPPING: &str = r#"{"properties":{"level":{"type":"keyword"},"n":{"type":"long"},"at":{"properties":{"span":{"type":"integer_range"}}}}}"#;
+        let state = Arc::new(Mutex::new(Typed {
+            fixed: Some(LIMIT),
+            ..Typed::default()
+        }));
+        let h = typed_bridge(&state);
+        let absent = ensured(h, MAPPING);
+        assert_eq!(absent["absent"], true, "{absent}");
+        assert!(
+            absent["limit"]
+                .as_str()
+                .is_some_and(|why| why.contains(LIMIT)),
+            "{absent}"
+        );
+        assert!(absent.get("error").is_none(), "{absent}");
+
+        state.lock().unwrap().doc = Some(typed_doc(false));
+        let lacking = ensured(h, MAPPING);
+        assert!(
+            lacking["limit"]
+                .as_str()
+                .is_some_and(|why| why.contains(LIMIT)),
+            "{lacking}"
+        );
+        assert!(lacking.get("absent").is_none(), "{lacking}");
+        let mut lacks: Vec<&str> = lacking["lacks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        lacks.sort_unstable();
+        lacks.dedup();
+        assert_eq!(lacks, ["at.span", "n"]);
+
+        for doc in [None, Some(typed_doc(false))] {
+            {
+                let mut s = state.lock().unwrap();
+                s.doc = doc;
+                s.fixed = Some("the key may not write");
+            }
+            let refused = ensured(h, MAPPING);
+            assert_eq!(refused["status"], STATUS_FORBIDDEN, "{refused}");
+            assert!(refused.get("limit").is_none(), "{refused}");
+        }
         close(h);
     }
 

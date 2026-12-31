@@ -237,7 +237,7 @@ final class InfinoSql {
                 IndexMetadata md = infinoIndex(state, name, index, reader);
                 InfinoAccess access = InfinoAccess.reading(index, what);
                 // An index in shard mode keeps its rows in a table per shard: each is a part.
-                for (String table : InfinoPlugin.tables().ensureAll(md)) {
+                for (String table : InfinoPlugin.tables().allForRead(md)) {
                     Map<String, Column> columns = InfinoNative.columns(table);
                     if (columns.isEmpty()) {
                         throw new IllegalStateException("[infino] table " + table + " has not been declared");
@@ -262,6 +262,7 @@ final class InfinoSql {
             if (parts.isEmpty()) {
                 throw InfinoAccess.refused("the " + (what.equals(WHAT) ? "statement" : "request") + " reads [" + name + "], and no index it names was authorized for the request");
             }
+            parts = InfinoNative.present(parts, Part::table);
             views.put(name, view(parts, false));
             searches.put(name, view(parts, true));
             tables.put(name, parts.stream().map(Part::table).toList());

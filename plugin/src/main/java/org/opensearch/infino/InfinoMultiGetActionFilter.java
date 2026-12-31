@@ -327,7 +327,7 @@ public class InfinoMultiGetActionFilter implements ActionFilter {
             }
             MultiGetRequest.Item item = mget.getItems().get(i);
             IndexMetadata md = indices.get(item.index());
-            String table = tables.ensureForDocument(md, item.id(), item.routing());
+            String table = tables.documentForRead(md, item.id(), item.routing());
             tableOfItem[i] = table;
             if (refresh && refreshed.add(table)) {
                 InfinoGetActionFilter.refresh(md, table);

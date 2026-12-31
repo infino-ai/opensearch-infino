@@ -5,6 +5,8 @@
 package org.opensearch.infino;
 
 import org.opensearch.OpenSearchSecurityException;
+import org.opensearch.cluster.metadata.IndexMetadata;
+import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.cache.Cache;
 import org.opensearch.common.cache.CacheBuilder;
 import org.opensearch.common.unit.TimeValue;
@@ -28,6 +30,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeSet;
 
 /**
  * An aggregation over shards of shard-mode indices that the coordinating node answers
@@ -179,6 +182,9 @@ final class InfinoExactAggregation extends InternalAggregation {
         List<Index> indices = new ArrayList<>(all.size());
         List<InfinoAccess> accesses = new ArrayList<>(all.size());
         try (ThreadContext.StoredContext reading = InfinoServices.readingFor(routed.task()); InfinoRowMemory memory = new InfinoRowMemory()) {
+            for (String index : new TreeSet<>(all.stream().map(Part::index).toList())) {
+                declareHere(index);
+            }
             for (Part p : all) {
                 // Fail closed: a part of an index the routing node did not record the user's access to is not read.
                 InfinoAccess access = routed.access().get(p.index());
@@ -191,6 +197,20 @@ final class InfinoExactAggregation extends InternalAggregation {
                 accesses.add(access);
             }
             return answers(builder, indices, plans, accesses, null, null, null, memory);
+        }
+    }
+
+    /**
+     * Declare {@code index}'s tables on this node for a read, as each shard's
+     * node did for its own: this node may hold no shard of the index, and then
+     * knows neither its mapping nor a table that waits for the account's row
+     * limit ({@link InfinoTables#forRead}).
+     */
+    private static void declareHere(String index) {
+        ClusterService clusters = InfinoServices.clusterService();
+        IndexMetadata md = clusters == null ? null : clusters.state().metadata().index(index);
+        if (md != null) {
+            InfinoPlugin.tables().allForRead(md);
         }
     }
 

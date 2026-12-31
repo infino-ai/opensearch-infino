@@ -944,7 +944,7 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
                     return;
                 }
                 try {
-                    String table = TABLES.ensure(indexShard.indexSettings().getIndexMetadata(), indexShard.shardId().id());
+                    String table = TABLES.forRead(indexShard.indexSettings().getIndexMetadata(), indexShard.shardId().id());
                     scheduleOptimize(indexShard, table);
                 } catch (Exception e) {
                     log.warn("[infino] table for {} could not be declared", indexShard.shardId().getIndexName(), e);
@@ -1001,7 +1001,7 @@ public class InfinoPlugin extends Plugin implements ActionPlugin, SearchPlugin, 
             return;
         }
         try {
-            InfinoSkeletonAdopter.start(shard, TABLES.ensure(shard.indexSettings().getIndexMetadata(), shard.shardId().id()));
+            InfinoSkeletonAdopter.start(shard, TABLES.forRead(shard.indexSettings().getIndexMetadata(), shard.shardId().id()));
         } catch (Exception e) {
             log.warn("[infino] the skeleton of {} could not be rebuilt", shard.shardId(), e);
         }

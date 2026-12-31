@@ -216,7 +216,7 @@ public class InfinoScrollActionFilter extends InfinoActionFilter {
                 if (md == null) {
                     throw new IndexNotFoundException(index);
                 }
-                tableOf.put(index, tables.ensure(md));
+                tableOf.put(index, tables.forRead(md));
             }
             TotalHits total = scroll.total;
             int size = scroll.source.size();
