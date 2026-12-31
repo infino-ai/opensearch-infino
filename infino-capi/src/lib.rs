@@ -286,6 +286,15 @@ const SERVICE_UNAVAILABLE: u16 = 503;
 /// the engine's error.
 const UNANSWERED: &str =
     "the hosted service could not be reached or did not answer in time; try again later";
+/// What the hosted service's refusal of a call that adds rows or columns
+/// says when the account holds as many rows, or vectors, as it may: a 403,
+/// as for a key without the right, so the two are told apart by the text.
+const HOSTED_LIMITS: [&str; 2] = ["row limit reached", "vector limit reached"];
+/// What the caller is told of a call refused because the account is full
+/// ([`account_full`]), ahead of the engine's error. The plugin reads the
+/// refusal by these words (its `InfinoNative.ACCOUNT_FULL`).
+const ACCOUNT_FULL: &str =
+    "the account is at its storage limit and takes no more until space is freed";
 /// The key of an error object marking a write the table refused, or that
 /// this node cannot answer, because another node took over the table's
 /// writes ([`InfinoError::Fenced`]).
@@ -301,6 +310,8 @@ const COUNTER_MASK: u64 = (1u64 << COUNTER_BITS) - 1;
 /// HTTP status of a caller's statement that is wrong: it does not parse or
 /// plan, or asks for what the engine does not do.
 const STATUS_BAD_REQUEST: u16 = 400;
+/// HTTP status of a hosted call its key, or its account's limits, refuse.
+const STATUS_FORBIDDEN: u16 = 403;
 /// HTTP status of a caller's statement naming a column or table that is not there.
 const STATUS_NOT_FOUND: u16 = 404;
 /// HTTP status of a caller's statement past the connection's memory budget,
@@ -1555,9 +1566,18 @@ fn status_in(message: &str) -> Option<u16> {
 
 /// The error object every entry point answers with: the message, and the
 /// HTTP status when the hosted service refused the call, so the plugin can
-/// answer its own caller with the same one (a key refused, an account at a
-/// limit) rather than a generic failure.
+/// answer its own caller with the same one (a key refused) rather than a
+/// generic failure. A call refused because the account is full
+/// ([`says_account_full`]) says so and is a 429, not the service's 403: the
+/// same call passes once space is freed, so a client is to send it again,
+/// as stock has it do for a write to a full disk (the flood-stage block).
 fn error_value(e: &str) -> Value {
+    if says_account_full(e) {
+        return json!({
+            "error": format!("{ACCOUNT_FULL}: {e}"),
+            "status": STATUS_TOO_MANY_REQUESTS,
+        });
+    }
     let mut v = json!({ "error": e });
     if let Some(status) = status_in(e) {
         v["status"] = json!(status);
@@ -6042,10 +6062,12 @@ fn hosted_schema_refusal(e: &InfinoError) -> Option<&str> {
 /// (`mismatched`, [`mismatched_column`]), and with the status a later try
 /// may pass under ([`refused_status`]), while every accepted half is one
 /// write. A write the hosted service could not take
-/// ([`ends_the_write`]: it did not answer, or turned the call away for the
-/// account's request rate) says nothing of the rows, and every half would
+/// ([`ends_the_write`]: it did not answer, turned the call away for the
+/// account's request rate, or refused it because the account is full) says
+/// nothing of the rows, and every half would
 /// meet the same service: it ends the call with that error, so a stalled or
-/// throttled service costs one write rather than one per document. A write
+/// throttled service, or a full account, costs one write rather than one per
+/// document. A write
 /// the table refused because another node took over its writes
 /// ([`InfinoError::Fenced`]) ends the call the same way ([`stops_the_write`]).
 /// Every document not written is reported under the status a client sends
@@ -6455,13 +6477,30 @@ fn rate_limited(e: &InfinoError) -> bool {
         if matches!(status_in(m), Some(STATUS_TOO_MANY_REQUESTS | STATUS_OVERLOADED)))
 }
 
+/// Whether the hosted service's error `message` refuses a call because the
+/// account holds as many rows or vectors as it may ([`HOSTED_LIMITS`]).
+fn says_account_full(message: &str) -> bool {
+    status_in(message) == Some(STATUS_FORBIDDEN)
+        && HOSTED_LIMITS.iter().any(|limit| message.contains(limit))
+}
+
+/// Whether the hosted service refused a call because the account is full
+/// ([`says_account_full`]). It checks what the account holds before it reads
+/// the call, so the call wrote nothing, a smaller one is refused the same
+/// way, and the same call passes once space is freed. It never refuses a
+/// delete or a read for it.
+fn account_full(e: &InfinoError) -> bool {
+    matches!(e, InfinoError::Backend(m) if says_account_full(m))
+}
+
 /// Whether a failed call ends the write it is part of: the hosted service
-/// could not be reached or did not answer ([`InfinoError::Unavailable`]), or
-/// turned the call away for the account's request rate ([`rate_limited`]).
-/// Neither says anything of the rows the call carried, and every later call
+/// could not be reached or did not answer ([`InfinoError::Unavailable`]),
+/// turned the call away for the account's request rate ([`rate_limited`]),
+/// or refused it because the account is full ([`account_full`]).
+/// None says anything of the rows the call carried, and every later call
 /// of the write would meet the same service, so none is made.
 fn ends_the_write(e: &InfinoError) -> bool {
-    matches!(e, InfinoError::Unavailable(_)) || rate_limited(e)
+    matches!(e, InfinoError::Unavailable(_)) || rate_limited(e) || account_full(e)
 }
 
 /// Whether a failed call stops a document-at-a-time write ([`write_halving`],
@@ -6478,12 +6517,13 @@ fn stops_the_write(e: &InfinoError) -> bool {
 
 /// The status a document is answered with when a write stopped by `stop`
 /// ([`stops_the_write`]) did not write it: 429 for a rate limit
-/// ([`rate_limited`]), 503 for a service that could not be reached or did
+/// ([`rate_limited`]) or a full account ([`account_full`]), 503 for a
+/// service that could not be reached or did
 /// not answer, and 503 for a table another node took the writes over from,
 /// whose new writer takes the document when the client sends it again;
 /// None for any other error.
 fn untried_status(stop: &InfinoError) -> Option<u16> {
-    if rate_limited(stop) {
+    if rate_limited(stop) || account_full(stop) {
         Some(STATUS_TOO_MANY_REQUESTS)
     } else if matches!(stop, InfinoError::Unavailable(_) | InfinoError::Fenced(_)) {
         Some(SERVICE_UNAVAILABLE)
@@ -6498,7 +6538,8 @@ fn untried_status(stop: &InfinoError) -> Option<u16> {
 /// calls answered before `stop` are not reported: they are written, and a
 /// client that sent them again would store an auto-id document twice.
 ///
-/// Under a rate limit none of `rows` is in the table, as the service wrote
+/// Under a rate limit, or a full account, none of `rows` is in the table, as
+/// the service wrote
 /// nothing of a call it turned away, so the retry stores each once. Under
 /// an unavailable service the call it did not answer may have landed: its
 /// documents are answered 503 all the same, as after any write that timed
@@ -6510,6 +6551,8 @@ fn untried(rows: &[(usize, Value)], stop: &InfinoError, failed: &mut Vec<Value>)
     };
     let reason = if matches!(stop, InfinoError::Unavailable(_)) {
         short_reason(format_args!("{UNANSWERED}: {stop}"))
+    } else if account_full(stop) {
+        short_reason(format_args!("{ACCOUNT_FULL}: {stop}"))
     } else {
         short_reason(stop)
     };
@@ -7972,8 +8015,9 @@ fn landed<T>(result: Result<T, InfinoError>, stop: &mut Option<InfinoError>) -> 
 /// documents land in parts until a later part finds it gone, answers only
 /// the documents not yet written: a client sends just those again, and an
 /// auto-id document already written is not stored twice. Turned away for
-/// the account's request rate ([`rate_limited`]), the call wrote nothing,
-/// and they are answered 429; unanswered, it may have landed, and they are
+/// the account's request rate ([`rate_limited`]), or refused because the
+/// account is full ([`account_full`]), the call wrote nothing, and they are
+/// answered 429; unanswered, it may have landed, and they are
 /// answered 503, as after any write that timed out: a retry looks their ids
 /// up and replaces those rows, so they are not stored twice, and a retry
 /// with `op_type=create` is answered 409 for them, as they exist.
@@ -20612,13 +20656,15 @@ mod tests {
     }
 
     /// A refused hosted call carries its status in the error object, read
-    /// off the engine's message; a message without one carries none.
+    /// off the engine's message; a message without one carries none. An
+    /// account at its limit is a 429, which a client sends again, though the
+    /// service answers it 403 ([`error_value`]).
     #[test]
     fn a_hosted_refusal_carries_its_status() {
         let limited = error_value(
             "append: server returned 403 (the key was refused for this call): free plan row limit reached",
         );
-        assert_eq!(limited["status"], 403, "{limited}");
+        assert_eq!(limited["status"], 429, "{limited}");
         assert!(
             limited["error"].as_str().unwrap().contains("row limit"),
             "{limited}"
@@ -22043,8 +22089,8 @@ mod tests {
 
     /// A rate limit (a 429 the hosted client passes on as an untyped backend
     /// error) is told apart from a refusal of the rows: like a service that
-    /// did not answer, it ends the write. A refusal of the rows, their size,
-    /// the key or the account's row limit does not; nor does a statement
+    /// did not answer, it ends the write. A refusal of the rows, their size
+    /// or the key does not; nor does a statement
     /// past the memory budget, which the caller is answered 429 for too.
     #[test]
     fn a_rate_limit_is_told_from_a_refusal_and_ends_the_write() {
@@ -22067,7 +22113,7 @@ mod tests {
             InfinoError::Backend("update: server returned 413: ".into()),
             InfinoError::Backend("append: server returned 500: x".into()),
             InfinoError::Backend(
-                "append: server returned 403: the key was refused for this call: account row limit reached"
+                "append: server returned 403: the key was refused for this call: it lacks `write`"
                     .into(),
             ),
             InfinoError::OverBudget("past the budget".into()),
@@ -22075,6 +22121,96 @@ mod tests {
         for e in &others {
             assert!(!rate_limited(e), "{e}");
             assert!(!ends_the_write(e), "{e}");
+        }
+    }
+
+    /// What the hosted service answers a call that adds rows with when the
+    /// account holds as many as it may.
+    const FULL_BODY: &str =
+        "account row limit reached: 1000 of 1000 rows stored \u{2014} delete rows to free space";
+
+    /// The hosted service's refusal of a call because the account is full, a
+    /// 403 as a refused key's is, is told apart by its text, for each limit
+    /// and plan it names: it ends the write, and is answered 429 under words
+    /// that say what is wrong, whether it reaches the bridge as an engine
+    /// error or as the text a declare passes on.
+    #[test]
+    fn a_full_account_is_told_from_a_refused_key_and_ends_the_write() {
+        for limit in [
+            FULL_BODY,
+            "account vector limit reached: 10 of 10 vectors stored",
+            "free plan row limit reached: 10 of 10 rows stored",
+        ] {
+            let text =
+                format!("append: server returned 403: the key was refused for this call: {limit}");
+            let full = InfinoError::Backend(text.clone());
+            assert!(account_full(&full), "{full}");
+            assert!(!rate_limited(&full), "{full}");
+            assert!(ends_the_write(&full), "{full}");
+            assert_eq!(untried_status(&full), Some(STATUS_TOO_MANY_REQUESTS));
+            for v in [engine_error_value(&full), error_value(&text)] {
+                assert_eq!(v["status"], STATUS_TOO_MANY_REQUESTS, "{v}");
+                let error = v["error"].as_str().unwrap();
+                assert!(error.starts_with(ACCOUNT_FULL), "{v}");
+                assert!(error.contains(limit), "{v}");
+            }
+        }
+        let key = InfinoError::Backend(
+            "append: server returned 403: the key was refused for this call: it lacks `write`"
+                .into(),
+        );
+        assert!(!account_full(&key));
+        assert_eq!(engine_error_value(&key)["status"], STATUS_FORBIDDEN);
+        // The words alone, in an answer of another status, are not the refusal.
+        let quoted = InfinoError::Backend("append: server returned 400: row limit reached".into());
+        assert!(!account_full(&quoted));
+    }
+
+    /// The plugin finds a refusal of a full account by [`ACCOUNT_FULL`], from
+    /// its own copy of it: were one reworded alone, the plugin would report a
+    /// request rate and take writes no commit can land.
+    #[test]
+    fn the_plugin_finds_a_full_account_by_the_same_words() {
+        let java =
+            fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(PLUGIN_NATIVE_SOURCE))
+                .expect("the plugin's InfinoNative.java");
+        let declared = format!("static final String ACCOUNT_FULL = \"{ACCOUNT_FULL}\";");
+        assert!(
+            java.contains(&declared),
+            "InfinoNative.java does not declare: {declared}"
+        );
+    }
+
+    /// An append of new documents, or a replace of old ones, refused because
+    /// the account is full costs one call, not one per document and one per
+    /// half: each document is reported under 429 with the service's reason,
+    /// and no row is deleted for documents the account has no room for.
+    #[test]
+    fn a_write_to_a_full_account_costs_one_call_and_answers_429() {
+        let ids = ["a", "b", "c", "d", "e", "f", "g", "h"];
+        for replacing in [false, true] {
+            let calls: Arc<Mutex<Vec<String>>> = Arc::default();
+            let seen = Arc::clone(&calls);
+            let h = logs_service(move |request| {
+                let op = ["append", "update", "delete", "count"]
+                    .into_iter()
+                    .find(|op| request.contains(&format!("/v1/{op}/")))?;
+                seen.lock().unwrap().push(op.to_string());
+                Some((STATUS_FORBIDDEN, FULL_BODY.as_bytes().to_vec()))
+            });
+            let p = prepare_logs(h, &ids);
+            let out = append_replacing(h, p, if replacing { &ids } else { &[] });
+            assert!(out.get("error").is_none(), "{out}");
+            assert_eq!(out["ok"], 0, "{out}");
+            assert_not_written(
+                out["failed"].as_array().unwrap(),
+                0..ids.len() as u64,
+                STATUS_TOO_MANY_REQUESTS,
+                ACCOUNT_FULL,
+            );
+            let op = if replacing { "update" } else { "append" };
+            assert_eq!(*calls.lock().unwrap(), [op], "{out}");
+            unsafe { infino_close(h) };
         }
     }
 

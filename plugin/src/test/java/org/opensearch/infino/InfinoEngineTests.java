@@ -1906,6 +1906,11 @@ public class InfinoEngineTests extends OpenSearchTestCase {
         assertNull(InfinoEngine.retryStatus(failure("append: server returned 400: update error: bad value", false)));
         assertNull("refused for what it carries", InfinoEngine.retryStatus(failure(RATE_LIMITED, true)));
         assertNull(InfinoEngine.retryStatus(failure("the table refused it", false)));
+        // The hosted service answers a full account 403, but takes the write once there is space.
+        assertEquals(
+            RestStatus.TOO_MANY_REQUESTS,
+            InfinoEngine.retryStatus(failure(InfinoNative.ACCOUNT_FULL + ": append: server returned 403: account row limit reached", false))
+        );
         // The status the bridge sets wins over the reason's text: a memory-budget refusal carries no service status in its reason.
         InfinoNative.PreparedFailure overBudget = new InfinoNative.PreparedFailure(
             0,

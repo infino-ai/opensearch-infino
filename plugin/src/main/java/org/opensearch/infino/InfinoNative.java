@@ -641,7 +641,7 @@ public final class InfinoNative {
 
     /**
      * The bridge answered with an error object. Carries the HTTP status a
-     * hosted refusal came with (a key refused, an account at a limit), so the
+     * hosted refusal came with (a key refused), so the
      * caller is answered with the same one and the service's own message;
      * anything else is an internal error. Says too whether the bridge marked
      * the error as the hosted service not answering ({@link #unavailable}).
@@ -730,7 +730,7 @@ public final class InfinoNative {
          * when this is no such error: 503 when the hosted service could not
          * be reached or did not answer ({@link #unavailable}), whatever
          * status it gave, and 429 when it turned the call away for the
-         * account's request rate. A call turned away wrote nothing.
+         * account's request rate or because the account is full ({@link #accountFull}). A call turned away wrote nothing.
          */
         public RestStatus retryStatus() {
             if (unavailable) {
@@ -2961,7 +2961,7 @@ public final class InfinoNative {
      * is null for a refusal of the document; else the write did not reach
      * the document because the hosted service ended it, and the client sends
      * it again: 429 when the service turned a call away for the account's
-     * request rate, so the document was not written, and 503 when it did not
+     * request rate or because the account is full ({@link #accountFull}), so the document was not written, and 503 when it did not
      * answer a call, which may have written it. {@code staleSchema} marks a
      * 503 for a document the hosted service refused for a column its batch
      * was typed without: the service did not write it either, and a later
@@ -2992,6 +2992,25 @@ public final class InfinoNative {
         public PreparedFailure(int batch, int index, String reason, boolean permanent, RestStatus status, boolean staleSchema, boolean overBudget, boolean neverFits) {
             this(batch, index, reason, permanent, status, staleSchema, overBudget, neverFits, false);
         }
+
+        /** Whether the hosted service refused the write because the account is full ({@link InfinoNative#accountFull}). */
+        boolean accountFull() {
+            return InfinoNative.accountFull(reason);
+        }
+    }
+
+    /**
+     * What the bridge says of a call the hosted service refused because the
+     * account holds as many rows or vectors as it may (the bridge's
+     * {@code ACCOUNT_FULL}), ahead of the service's own reason, under status
+     * 429. The call wrote nothing, a smaller one is refused the same way, and
+     * the same call passes once space is freed; no delete is refused for it.
+     */
+    static final String ACCOUNT_FULL = "the account is at its storage limit and takes no more until space is freed";
+
+    /** Whether the bridge's {@code message} says the account is full ({@link #ACCOUNT_FULL}). */
+    static boolean accountFull(String message) {
+        return message != null && message.contains(ACCOUNT_FULL);
     }
 
     /**

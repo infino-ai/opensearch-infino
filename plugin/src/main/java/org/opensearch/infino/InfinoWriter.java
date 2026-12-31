@@ -1983,7 +1983,8 @@ public final class InfinoWriter {
      * one write hold ({@link InfinoNative.PreparedFailure#neverFits}), as no
      * try of it passes until the setting is raised; a document the hosted service turned away for the account's
      * request rate, or the engine had no room for in the node's memory
-     * budget, is a 429, as a stock shard answers a write it has no room for,
+     * budget, or refused because the account is full
+     * ({@link InfinoNative#accountFull}), is a 429, as a stock shard answers a write it has no room for,
      * which a client sends again. Nothing of it was written, so the write
      * sent again is stored once. A document whose call the service did not
      * answer is a 503, which a client sends again too, and so is one the
@@ -2004,6 +2005,8 @@ public final class InfinoWriter {
         }
         Exception cause = f.overBudget()
             ? new OpenSearchRejectedExecutionException("[infino] the node's memory budget (infino.connection.memory_budget) had no room for the write; send it again: " + f.reason())
+            : f.accountFull()
+            ? new OpenSearchRejectedExecutionException("[infino] " + f.reason())
             : f.status() == RestStatus.TOO_MANY_REQUESTS
             ? new OpenSearchRejectedExecutionException("[infino] the hosted service limited the account's request rate; send the write again: " + f.reason())
             : new InfinoNative.InfinoException("[infino] " + f.reason(), f.status(), f.status() == RestStatus.SERVICE_UNAVAILABLE);
@@ -2020,11 +2023,14 @@ public final class InfinoWriter {
      * ({@link InfinoNative.PreparedFailure#overBudget}), and one whose row
      * landed but whose id's old rows could not be deleted a 503
      * ({@link InfinoNative.PreparedFailure#landed}), but none of them ended
-     * the append: the rest of it went on.
+     * the append: the rest of it went on. A full account
+     * ({@link InfinoNative.PreparedFailure#accountFull}) ends the append but
+     * not what follows it: the service still takes the batch's deletes, which
+     * free the space the writes wait for.
      */
     static RestStatus endedBy(Map<String, InfinoNative.PreparedFailure> notTaken) {
         for (InfinoNative.PreparedFailure f : notTaken.values()) {
-            if (f.status() != null && !f.staleSchema() && !f.overBudget() && !f.landed()) {
+            if (f.status() != null && !f.staleSchema() && !f.overBudget() && !f.landed() && !f.accountFull()) {
                 return f.status();
             }
         }
