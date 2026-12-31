@@ -23,8 +23,10 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -191,6 +193,76 @@ public class InfinoIpOrderTests extends OpenSearchTestCase {
                 continue;
             }
             assertEquals(text, expected, InfinoIp.encoded(text));
+        }
+    }
+
+    /** Every spelling the table accepts of one address: groups with or without leading zeros, any run of zero groups left out, an IPv4 tail, either case. */
+    private static List<String> spellings(byte[] address) {
+        String[] groups = new String[8];
+        for (int i = 0; i < groups.length; i++) {
+            groups[i] = String.format(Locale.ROOT, randomBoolean() ? "%04x" : "%x", (address[2 * i] & 0xff) << 8 | address[2 * i + 1] & 0xff);
+        }
+        List<List<String>> written = new ArrayList<>(List.of(List.of(groups)));
+        List<String> tailed = new ArrayList<>(List.of(groups).subList(0, 6));
+        tailed.add((address[12] & 0xff) + "." + (address[13] & 0xff) + "." + (address[14] & 0xff) + "." + (address[15] & 0xff));
+        written.add(tailed);
+        List<String> out = new ArrayList<>();
+        for (List<String> form : written) {
+            out.add(String.join(":", form));
+            for (int from = 0; from < form.size(); from++) {
+                for (int to = from + 1; to <= form.size() && form.get(to - 1).matches("0+"); to++) {
+                    out.add(String.join(":", form.subList(0, from)) + "::" + String.join(":", form.subList(to, form.size())));
+                }
+            }
+        }
+        return out.stream().map(text -> randomBoolean() ? text.toUpperCase(Locale.ROOT) : text).toList();
+    }
+
+    /** The pattern of a block finds the addresses stock finds in it, in every spelling, and the statement's test is that pattern's. */
+    public void testABlockIsAPatternOfItsAddressesInEverySpelling() {
+        for (int round = 0; round < 300; round++) {
+            byte[] address = new byte[16];
+            for (int i = 0; i < address.length; i++) {
+                address[i] = randomFrom((byte) 0, (byte) 0, (byte) 0, (byte) 1, (byte) 0xff, randomByte());
+            }
+            int bits = randomIntBetween(0, 96);
+            String block = spellings(address).get(0) + "/" + bits;
+            Pattern pattern = Pattern.compile(InfinoIp.blockPattern(block));
+            for (int other = 0; other < 20; other++) {
+                byte[] near = address.clone();
+                // Alike up to about the block's length, where a wrong bound would show.
+                int differs = Math.min(127, Math.max(0, bits + randomIntBetween(-20, 20)));
+                near[differs / 8] ^= (byte) (0x80 >> differs % 8);
+                if (randomBoolean()) {
+                    Arrays.fill(near, randomIntBetween(differs / 8 + 1, 16), 16, (byte) 0);
+                }
+                for (String text : spellings(near)) {
+                    assertEquals(text + " in " + block, InfinoIp.inBlock(text, block), pattern.matcher(text).find());
+                }
+            }
+            String v4 = NetworkAddress.format(randomIp(true));
+            assertEquals(v4 + " in " + block, InfinoIp.inBlock(v4, block), pattern.matcher(v4).find());
+        }
+        assertNull(InfinoIp.blockPattern("2001:db8::/97"));
+    }
+
+    /** A block in a term finds the documents with an address in it, read by the engine. */
+    public void testABlockFindsTheAddressesInIt() {
+        for (String block : List.of("::/0", "::/8", "::/64", "::/80", "::/96", "2001:db8::/32", "2001:db8::/47", "2001:db8::/64",
+            "2001:db8::/126", "2001:db8::1/128", "fc00::/7", "fe80::/10", "ff00::/8", "1:2:3:4:5:6::/96", "1:2:3:4:5:6:7::/112", "10.0.0.0/8")) {
+            List<String> expected = new ArrayList<>();
+            for (int i = 0; i < ADDRESSES.size(); i++) {
+                if (InfinoIp.inBlock(ADDRESSES.get(i), block)) {
+                    expected.add(Integer.toString(i));
+                }
+            }
+            if (SEVERAL.stream().anyMatch(a -> InfinoIp.inBlock(a, block))) {
+                expected.add(SEVERAL_ID);
+            }
+            expected.sort(Comparator.naturalOrder());
+            List<String> got = ids(rows(new SearchSourceBuilder().query(QueryBuilders.termQuery("addr", block))));
+            got.sort(Comparator.naturalOrder());
+            assertEquals(block, expected, got);
         }
     }
 
