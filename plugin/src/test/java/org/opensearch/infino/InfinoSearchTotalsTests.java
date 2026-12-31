@@ -11,6 +11,7 @@ import org.apache.lucene.search.TotalHits;
 import org.opensearch.common.logging.Loggers;
 import org.opensearch.core.index.Index;
 import org.opensearch.index.query.BoolQueryBuilder;
+import org.opensearch.index.query.MatchPhraseQueryBuilder;
 import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.infino.InfinoSearch.CountedRows;
@@ -231,6 +232,36 @@ public class InfinoSearchTotalsTests extends OpenSearchTestCase {
                 assertEquals(2, page.hits().size());
             });
             assertFalse(sql.isEmpty());
+        } finally {
+            InfinoNative.dropTable(table);
+        }
+    }
+
+    /** So does a page read through a text clause, scored or not, when the conditions beside it rule out every row. */
+    public void testAPageOfATextClauseTheStatisticsRuleOutRunsNoStatement() {
+        String table = "totals_ruled_out_text";
+        InfinoNative.dropTable(table);
+        InfinoNative.ensureTable(table, "{\"properties\":{\"kind\":{\"type\":\"keyword\"},\"message\":{\"type\":\"text\"}}}");
+        try {
+            String[] ids = { "1", "2" };
+            String[] docs = { "{\"kind\":\"keep\",\"message\":\"a quick fox\"}", "{\"kind\":\"drop\",\"message\":\"a quick dog\"}" };
+            assertEquals(2, InfinoNative.indexBatch(table, ids, docs, 2).ok());
+            for (boolean scored : new boolean[] { false, true }) {
+                for (String kind : List.of("zzz", "keep")) {
+                    BoolQueryBuilder query = QueryBuilders.boolQuery().filter(QueryBuilders.termQuery("kind", kind));
+                    MatchPhraseQueryBuilder phrase = QueryBuilders.matchPhraseQuery("message", "quick fox");
+                    SearchSourceBuilder source = new SearchSourceBuilder().size(10).query(scored ? query.must(phrase) : query.filter(phrase)).fetchSource(false);
+                    InfinoSearch.Plan plan = InfinoSearch.plan(table, source, System.currentTimeMillis());
+                    assertNotNull(plan.query().principal());
+                    int held = kind.equals("keep") ? 1 : 0;
+                    List<String> sql = statementsOf(() -> {
+                        InfinoSearch.Page page = InfinoSearch.page(new Index(table, "_na_"), plan, source, true, true, false, 0);
+                        assertEquals(held, page.total());
+                        assertEquals(held, page.hits().size());
+                    });
+                    assertEquals(sql.toString(), held == 0, sql.isEmpty());
+                }
+            }
         } finally {
             InfinoNative.dropTable(table);
         }
