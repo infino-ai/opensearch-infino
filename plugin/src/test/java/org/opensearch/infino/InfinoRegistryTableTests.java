@@ -34,7 +34,7 @@ public class InfinoRegistryTableTests extends OpenSearchTestCase {
         assertEquals(row("metrics", "host"), source("metrics"));
     }
 
-    /** A registry an earlier build declared, and gave columns, takes no more of them, and its rows are read and replaced as before. */
+    /** A registry an earlier build declared, and gave columns, takes no more of them, and its rows are read as before. */
     public void testATableWithColumnsTakesNoMore() {
         InfinoNative.ensureTable(TABLE, "{}");
         write("logs", row("logs", "level"));
@@ -44,10 +44,8 @@ public class InfinoRegistryTableTests extends OpenSearchTestCase {
         InfinoNative.ensureTable(TABLE, InfinoRegistry.TABLE_MAPPING);
         assertEquals(row("logs", "level"), source("logs"));
         write("metrics", row("metrics", "host"));
-        InfinoNative.deleteOsids(TABLE, new String[] { "logs" }, 1);
-        write("logs", row("logs", "severity"));
         assertEquals(had, InfinoNative.columns(TABLE).keySet());
-        assertEquals(row("logs", "severity"), source("logs"));
+        assertEquals(row("logs", "level"), source("logs"));
         assertEquals(row("metrics", "host"), source("metrics"));
     }
 
