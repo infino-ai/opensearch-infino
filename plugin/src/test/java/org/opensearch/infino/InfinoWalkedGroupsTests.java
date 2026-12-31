@@ -1024,6 +1024,39 @@ public class InfinoWalkedGroupsTests extends OpenSearchTestCase {
         });
     }
 
+    /** Levels ordered by a metric of theirs are ranked from the rows as by the statement, in either direction and where a group has no value. */
+    public void testLevelsOrderedByAMetricAreRankedFromTheRowsAsByTheStatement() {
+        withTable(() -> {
+            index(
+                200,
+                i -> (tag(i) == null ? "" : "\"tag\":\"" + tag(i) + "\",") + (i % 5 == 0 ? "" : "\"n\":" + randomIntBetween(-9, 9) + ",")
+                    + "\"ip\":\"10.0.0." + i % 15 + "\",\"flag\":" + randomBoolean()
+            );
+            for (boolean ascending : new boolean[] { true, false }) {
+                for (String by : List.of("s", "v", "t.min", "t.max", "t.count", "d", "values")) {
+                    List<BucketOrder> order = List.of(BucketOrder.aggregation(by, ascending), BucketOrder.count(false));
+                    for (int size : new int[] { 1, 4, 20 }) {
+                        isTheStatementsAnswer(
+                            withMetrics(AggregationBuilders.terms("a").field("ip").size(size).order(order)).subAggregation(
+                                withMetrics(AggregationBuilders.terms("b").field("tag").size(size).order(order)).subAggregation(
+                                    withMetrics(AggregationBuilders.terms("c").field("flag").size(size).order(order))
+                                )
+                            )
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    private static TermsAggregationBuilder withMetrics(TermsAggregationBuilder level) {
+        return level.subAggregation(AggregationBuilders.sum("s").field("n"))
+            .subAggregation(AggregationBuilders.avg("v").field("n"))
+            .subAggregation(AggregationBuilders.stats("t").field("n"))
+            .subAggregation(AggregationBuilders.cardinality("d").field("n"))
+            .subAggregation(AggregationBuilders.count("values").field("n"));
+    }
+
     /** Levels under a terms level or a histogram take one statement, whatever rows lack a key and however few buckets each keeps, and answer as from the rows. */
     public void testLevelsUnderOthersAreReadInOneStatement() {
         withTable(() -> {
@@ -1355,7 +1388,7 @@ public class InfinoWalkedGroupsTests extends OpenSearchTestCase {
             List.of(new WalkedKey("p", null), new WalkedKey("c", null)),
             kept,
             List.of(),
-            "doc_count DESC, {key} ASC",
+            InfinoAggregationProcessor.sortTermsOf("doc_count DESC, {key} ASC", List.of()),
             KeyKind.LONG,
             2
         );
@@ -1388,7 +1421,7 @@ public class InfinoWalkedGroupsTests extends OpenSearchTestCase {
                 List.of(new WalkedKey("p", null), new WalkedKey("c", null)),
                 List.of(List.of("a")),
                 List.of(),
-                "doc_count DESC, {key} ASC",
+                InfinoAggregationProcessor.sortTermsOf("doc_count DESC, {key} ASC", List.of()),
                 KeyKind.DOUBLE,
                 10
             )

@@ -504,7 +504,8 @@ public class InfinoAggregationProcessor {
      * picked here ({@link #pickTopTerms}), so the same search does not read
      * them again only to leave them to the window statement. Two statements
      * that share a hash only lose the faster pick: both ways rank alike,
-     * whole numbers past 2^53 aside, which the pick compares as doubles.
+     * whole numbers past 2^53 aside, which are compared as doubles, as stock
+     * does, wherever groups are ranked here ({@link #sortTerms}).
      */
     private static final Cache<Integer, Boolean> MANY_GROUPS = CacheBuilder.<Integer, Boolean>builder()
         .setExpireAfterWrite(TimeValue.timeValueMinutes(10))
@@ -7412,7 +7413,7 @@ public class InfinoAggregationProcessor {
         }
         Set<String> own = new LinkedHashSet<>(key);
         boolean grouped = !terms && !histogram
-            || b instanceof TermsAggregationBuilder t && (t.includeExclude() == null || !listed) && t.minDocCount() <= 1 && ordersByCountAndKey(t.order())
+            || b instanceof TermsAggregationBuilder t && (t.includeExclude() == null || !listed) && t.minDocCount() <= 1
             || b instanceof DateHistogramAggregationBuilder d && d.hardBounds() == null
             || b instanceof HistogramAggregationBuilder h && Grouped.hardBounds(h) == null;
         for (AggregationBuilder metric : metrics) {
@@ -7433,11 +7434,6 @@ public class InfinoAggregationProcessor {
             columns.addAll(below);
         }
         return grouped && all;
-    }
-
-    /** Whether {@code order} uses only the count and the key, no metric ({@link #ordersByMetric}). */
-    private static boolean ordersByCountAndKey(BucketOrder order) {
-        return orderClause(order, List.of()) != null;
     }
 
     /** The metric types {@link #walkedMetrics} computes. */
@@ -7792,8 +7788,7 @@ public class InfinoAggregationProcessor {
      * Only where every level down to this one is a terms level keyed by a
      * column itself ({@link #walkedKey}, one of {@link #WALKED_TERMS_KEYS}),
      * over the plain table, and this level has no minimum count above 1 or
-     * condition of its own, orders by count and key only
-     * ({@link #ordersByMetric}), and has metrics {@link #walkedMetrics} computes.
+     * condition of its own, and metrics {@link #walkedMetrics} computes.
      * Null, for the window statement, for any other level, when
      * {@link #walkedRows} leaves the rows unread, or when {@link #nestedTermsOfRows}
      * cannot answer as the statement would.
@@ -7825,12 +7820,12 @@ public class InfinoAggregationProcessor {
         if (rows == null) {
             return null;
         }
-        return nestedTermsOfRows(rows, keys, kept, metrics, level.orderTemplate, level.keyKind, level.size);
+        return nestedTermsOfRows(rows, keys, kept, metrics, sortTermsOf(level.orderTemplate, level.metrics), level.keyKind, level.size);
     }
 
-    /** Whether a terms level's groups are its rows' alone: no condition or minimum count of its own, and an order by count and key only. */
+    /** Whether a terms level's groups are its rows' alone: no condition or minimum count of its own. */
     private static boolean countedFromRows(Grouped level) {
-        return level.within == null && level.minDocCount <= 1 && !ordersByMetric(level);
+        return level.within == null && level.minDocCount <= 1;
     }
 
     /**
@@ -7921,8 +7916,8 @@ public class InfinoAggregationProcessor {
             // A shard sends every bucket of a histogram, in key order.
             levels.add(
                 level.terms
-                    ? new WalkedLevel(metrics, level.orderTemplate, level.keyKind, level.size)
-                    : new WalkedLevel(metrics, "{key} ASC", KeyKind.LONG, Integer.MAX_VALUE)
+                    ? new WalkedLevel(metrics, sortTermsOf(level.orderTemplate, level.metrics), level.keyKind, level.size)
+                    : new WalkedLevel(metrics, List.of(COUNT_AND_KEY_TERMS.get("{key} ASC")), KeyKind.LONG, Integer.MAX_VALUE)
             );
         }
         List<WalkedMetric> metrics = histogram ? walkedMetrics(last) : List.of();
@@ -8076,7 +8071,7 @@ public class InfinoAggregationProcessor {
     }
 
     /** How {@link #termsOverShards} counts one level: its metrics, its order over keys of its kind, and how many groups it keeps. */
-    record WalkedLevel(List<WalkedMetric> metrics, String orderTemplate, KeyKind keyKind, int size) {}
+    record WalkedLevel(List<WalkedMetric> metrics, List<SortTerm> order, KeyKind keyKind, int size) {}
 
     /**
      * The groups of nested terms {@code levels}, keyed by {@code keys}, over
@@ -8120,7 +8115,7 @@ public class InfinoAggregationProcessor {
                 down,
                 kept,
                 level.metrics(),
-                level.orderTemplate(),
+                level.order(),
                 level.keyKind(),
                 level.size()
             );
@@ -8145,7 +8140,9 @@ public class InfinoAggregationProcessor {
     private static ShardRows withoutDroppedGroups(List<Map<String, Object>> rows, List<WalkedKey> keys, List<List<Object>> kept, WalkedLevel level) {
         Map<List<String>, Long> dropped = new HashMap<>();
         Map<List<String>, Long> errors = new HashMap<>();
-        List<SortTerm> order = sortTermsOf(level.orderTemplate(), List.of());
+        // A shard ranks its groups by its own figures: only the metrics the order reads.
+        Set<String> ranked = level.order().stream().filter(term -> term.by() != null).map(term -> term.by().metric().alias).collect(Collectors.toSet());
+        List<WalkedMetric> ranking = level.metrics().stream().filter(m -> ranked.contains(m.alias())).toList();
         int depth = keys.size() - 1;
         List<Map<String, Object>> out = new ArrayList<>(rows.size());
         Map<List<String>, List<Map<String, Object>>> under = rowsUnder(rows, keys.subList(0, depth), kept);
@@ -8153,7 +8150,7 @@ public class InfinoAggregationProcessor {
             return null;
         }
         for (Map.Entry<List<String>, List<Map<String, Object>>> parent : under.entrySet()) {
-            List<Map<String, Object>> groups = termsOfRows(parent.getValue(), keys.get(depth), false, List.of());
+            List<Map<String, Object>> groups = termsOfRows(parent.getValue(), keys.get(depth), false, ranking);
             if (groups == null) {
                 return null;
             }
@@ -8161,7 +8158,7 @@ public class InfinoAggregationProcessor {
                 out.addAll(parent.getValue());
                 continue;
             }
-            sortTerms(order, level.keyKind(), "k0", groups);
+            sortTerms(level.order(), level.keyKind(), "k0", groups);
             errors.merge(parent.getKey(), asLong(groups.get(level.size() - 1).get("doc_count")), Long::sum);
             Set<Object> past = new HashSet<>();
             for (Map<String, Object> group : groups.subList(level.size(), groups.size())) {
@@ -8223,7 +8220,7 @@ public class InfinoAggregationProcessor {
      * the level's last, and its metrics' columns): for each parent bucket of
      * {@code kept}, in that order, the groups {@link #termsOfRows} gives over
      * the rows under it, the rows missing the level's key in none, sorted by
-     * {@code orderTemplate} over keys of {@code keyKind} as the statement's
+     * {@code order} over keys of {@code keyKind} as the statement's
      * ORDER BY sorts them, the first {@code size} kept, each with every
      * level's key ({@code k0} to {@code kN}), its rank {@code rn} from 1, and
      * {@code keyed_total}, the rows of every group under the parent. A parent
@@ -8236,11 +8233,10 @@ public class InfinoAggregationProcessor {
         List<WalkedKey> keys,
         List<List<Object>> kept,
         List<WalkedMetric> metrics,
-        String orderTemplate,
+        List<SortTerm> order,
         KeyKind keyKind,
         int size
     ) {
-        List<SortTerm> order = sortTermsOf(orderTemplate, List.of());
         int depth = keys.size() - 1;
         Map<List<String>, List<Map<String, Object>>> under = rowsUnder(rows, keys.subList(0, depth), kept);
         if (under == null) {
@@ -8982,8 +8978,7 @@ public class InfinoAggregationProcessor {
                 boolean picks = i == 0
                     && level.terms
                     && cut.isEmpty()
-                    && (!dropsUnderMinimum || minimumLast)
-                    && !ordersByMetric(level);
+                    && (!dropsUnderMinimum || minimumLast);
                 List<Map<String, Object>> walked = null;
                 if (together == null && picks && (readAhead.isEmpty() || !readAhead.containsKey(inner.get()))) {
                     // The level's groups computed from the rows, when they can be, for

@@ -291,9 +291,19 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
                 index(tables[t], docs);
             }
             for (int size : new int[] { 1, 2, 4, 20 }) {
-                for (BucketOrder order : List.of(BucketOrder.count(false), BucketOrder.key(true), BucketOrder.key(false))) {
-                    TermsAggregationBuilder p = AggregationBuilders.terms("a").field("p").size(size).shardSize(size).order(order);
-                    TermsAggregationBuilder c = AggregationBuilders.terms("b").field("c").size(size).shardSize(size).order(order);
+                for (List<BucketOrder> orders : List.of(
+                    List.of(BucketOrder.count(false), BucketOrder.count(false)),
+                    List.of(BucketOrder.key(true), BucketOrder.key(true)),
+                    List.of(BucketOrder.key(false), BucketOrder.key(false)),
+                    List.of(BucketOrder.aggregation("dn", false), BucketOrder.aggregation("s.sum", false)),
+                    List.of(BucketOrder.aggregation("total", true), BucketOrder.aggregation("s.max", true)),
+                    // The last table has no c, so each of its groups ties.
+                    List.of(BucketOrder.aggregation("dc", true), BucketOrder.aggregation("dp", false)),
+                    List.of(BucketOrder.aggregation("dc", false), BucketOrder.aggregation("s.min", false)),
+                    List.of(BucketOrder.compound(BucketOrder.aggregation("total", false), BucketOrder.count(false)), BucketOrder.aggregation("s.avg", false))
+                )) {
+                    TermsAggregationBuilder p = AggregationBuilders.terms("a").field("p").size(size).shardSize(size).order(orders.get(0));
+                    TermsAggregationBuilder c = AggregationBuilders.terms("b").field("c").size(size).shardSize(size).order(orders.get(1));
                     TermsAggregationBuilder n = AggregationBuilders.terms("d").field("n").size(size).shardSize(size);
                     if (randomBoolean()) {
                         p.missing(randomFrom("none", "p1"));
@@ -314,6 +324,7 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
                     }
                     AggregationBuilder agg = p.subAggregation(AggregationBuilders.cardinality("dc").field("c"))
                         .subAggregation(AggregationBuilders.cardinality("dn").field("n"))
+                        .subAggregation(AggregationBuilders.sum("total").field("n"))
                         .subAggregation(
                             c.subAggregation(AggregationBuilders.cardinality("dp").field("p"))
                                 .subAggregation(AggregationBuilders.stats("s").field("n"))
@@ -823,6 +834,7 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
         for (AggregationBuilder kept : List.of(
             distinct,
             AggregationBuilders.terms("a").field("uid").subAggregation(distinct),
+            AggregationBuilders.terms("a").field("uid").order(BucketOrder.aggregation("c", false)).subAggregation(distinct),
             AggregationBuilders.terms("a").field("uid").subAggregation(AggregationBuilders.terms("b").field("uid").subAggregation(distinct))
         )) {
             assertTrue(kept.toString(), new InfinoRowReads(List.of(kept)).any(plan, true));
@@ -830,7 +842,6 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
         for (AggregationBuilder left : List.of(
             AggregationBuilders.percentiles("a").field("uid"),
             AggregationBuilders.terms("a").field("uid").minDocCount(2).subAggregation(distinct),
-            AggregationBuilders.terms("a").field("uid").order(BucketOrder.aggregation("c", false)).subAggregation(distinct),
             AggregationBuilders.terms("a").field("tags").subAggregation(distinct),
             AggregationBuilders.terms("a").field("uid").subAggregation(AggregationBuilders.terms("b").field("uid").minDocCount(2).subAggregation(distinct)),
             AggregationBuilders.terms("a").field("uid").minDocCount(0).subAggregation(distinct),
@@ -849,10 +860,10 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
         // The top level is computed from the rows even though the one under it is not.
         AggregationBuilder half = AggregationBuilders.terms("a").field("uid").subAggregation(AggregationBuilders.terms("b").field("uid").minDocCount(2));
         assertTrue(new InfinoRowReads(List.of(half)).any(plan, false));
-        // The level below is computed from the rows even though a statement orders the top one.
+        // The level below is computed from the rows even though a statement counts the top one.
         AggregationBuilder under = AggregationBuilders.terms("a")
             .field("uid")
-            .order(BucketOrder.aggregation("c", false))
+            .minDocCount(2)
             .subAggregation(distinct)
             .subAggregation(AggregationBuilders.terms("b").field("uid"));
         assertTrue(new InfinoRowReads(List.of(under)).any(plan, false));
@@ -982,7 +993,6 @@ public class InfinoAggregationOverSeveralTests extends OpenSearchTestCase {
         Map<Index, String> tables = Map.of(a, MULTI_A, b, MULTI_B);
         List<AggregationBuilder> unanswered = List.of(
             AggregationBuilders.percentiles("a").field("n"),
-            AggregationBuilders.terms("a").field("uid").order(BucketOrder.aggregation("c", false)).subAggregation(AggregationBuilders.cardinality("c").field("uid")),
             AggregationBuilders.terms("a").field("uid").minDocCount(2).subAggregation(AggregationBuilders.cardinality("c").field("uid")),
             AggregationBuilders.terms("a").field("tags").subAggregation(AggregationBuilders.cardinality("c").field("uid")),
             AggregationBuilders.terms("a").field("ghost").subAggregation(AggregationBuilders.cardinality("c").field("uid")),

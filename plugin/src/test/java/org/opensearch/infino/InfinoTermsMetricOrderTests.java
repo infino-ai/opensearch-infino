@@ -181,12 +181,12 @@ public class InfinoTermsMetricOrderTests extends OpenSearchTestCase {
     }
 
     /**
-     * A level of more groups than are picked from is sorted by the window statement as the picked ones are,
+     * A level of more groups than are picked from, over a table too large to read, is sorted by the window statement as the picked ones are,
      * a group with no values as 0 or -Infinity, and the same search does not read its groups again to pick from.
      */
     public void testALevelOfManyGroupsSortsAlikeAndReadsThemOnce() {
         String table = "terms_metric_order_" + randomAlphaOfLength(8).toLowerCase(Locale.ROOT);
-        int groups = 1_001;
+        int groups = InfinoAggregationProcessor.MAX_WALKED_ROWS + 1;
         String[] ids = new String[groups];
         String[] sources = new String[groups];
         for (int i = 0; i < groups; i++) {
