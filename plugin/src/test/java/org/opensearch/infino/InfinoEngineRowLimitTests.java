@@ -87,8 +87,8 @@ public class InfinoEngineRowLimitTests extends EngineTestCase {
 
     /**
      * A shard created at the limit starts, reads as empty and answers a write
-     * with the service's refusal; once there is room its next write makes the
-     * table, with nothing restarted.
+     * with the service's refusal; once there is room a write after the pause
+     * makes the table, with nothing restarted.
      */
     public void testAShardCreatedAtTheLimitStartsAndTakesWritesOnceThereIsRoom() throws Exception {
         service.full = true;
@@ -97,10 +97,11 @@ public class InfinoEngineRowLimitTests extends EngineTestCase {
             assertEquals(0, InfinoSkeletonAdopter.tableRows(InfinoPlugin.tables().forRead(defaultSettings.getIndexMetadata(), shardId.id())));
             Engine.IndexResult refused = write(engine, "1");
             assertEquals(Engine.Result.Type.FAILURE, refused.getResultType());
-            assertEquals(RestStatus.FORBIDDEN, ((InfinoNative.InfinoException) refused.getFailure()).status());
+            assertEquals(RestStatus.TOO_MANY_REQUESTS, ((InfinoNative.InfinoException) refused.getFailure()).status());
 
             service.full = false;
-            assertEquals(Engine.Result.Type.SUCCESS, write(engine, "1").getResultType());
+            // The writes after a refused one are refused until its pause ends.
+            assertBusy(() -> assertEquals(Engine.Result.Type.SUCCESS, write(engine, "1").getResultType()));
             engine.commitBeforeSync();
             assertTrue(service.holds(table));
             assertEquals(1, InfinoSkeletonAdopter.tableRows(table));

@@ -281,10 +281,6 @@ const STATUS_DIGITS: usize = 3;
 /// The status the hosted service refuses a call with that the key or the
 /// account does not allow.
 const STATUS_FORBIDDEN: u16 = 403;
-/// What the hosted service says, beside a 403, of a call that adds rows,
-/// columns or tables to an account that stores as many rows as it may
-/// (see [`at_row_limit`]).
-const ROW_LIMIT_REACHED: &str = "row limit reached";
 /// The status of an error from a hosted service that could not be reached
 /// or did not answer in time: a later try may pass.
 const SERVICE_UNAVAILABLE: u16 = 503;
@@ -317,8 +313,6 @@ const COUNTER_MASK: u64 = (1u64 << COUNTER_BITS) - 1;
 /// HTTP status of a caller's statement that is wrong: it does not parse or
 /// plan, or asks for what the engine does not do.
 const STATUS_BAD_REQUEST: u16 = 400;
-/// HTTP status of a hosted call its key, or its account's limits, refuse.
-const STATUS_FORBIDDEN: u16 = 403;
 /// HTTP status of a caller's statement naming a column or table that is not there.
 const STATUS_NOT_FOUND: u16 = 404;
 /// HTTP status of a caller's statement past the connection's memory budget,
@@ -1569,13 +1563,6 @@ fn bridge_ref<'a>(h: *mut Bridge) -> Option<&'a Bridge> {
 fn status_in(message: &str) -> Option<u16> {
     let rest = message.split(STATUS_MARKER).nth(1)?;
     rest.get(..STATUS_DIGITS)?.parse().ok()
-}
-
-/// Whether the hosted service refused a call because the account stores as
-/// many rows as it may, and for nothing else: a key without the right to the
-/// call is a 403 too, and does not pass once rows are deleted.
-fn at_row_limit(message: &str) -> bool {
-    status_in(message) == Some(STATUS_FORBIDDEN) && message.contains(ROW_LIMIT_REACHED)
 }
 
 /// The error object every entry point answers with: the message, and the
@@ -3645,7 +3632,7 @@ impl Columns {
 /// under `refused` when the table does not exist.
 ///
 /// A table the hosted service does not create, or does not add columns to,
-/// because the account is at its row limit ([`at_row_limit`]) is answered
+/// because the account is at its row limit ([`says_account_full`]) is answered
 /// with the service's message under `limit`, and with what the table is
 /// left without: `absent` when it does not exist, else the mapped fields it
 /// has no column for under `lacks`. A caller that writes takes it as the
@@ -4018,7 +4005,7 @@ fn declare_table(
                 bridge.forget(name);
                 if let Err(e) = applied {
                     let why = e.to_string();
-                    if !at_row_limit(&why) {
+                    if !says_account_full(&why) {
                         return Err(why);
                     }
                     // As the mapping names them, a range field once for each of its ends.
@@ -4030,7 +4017,7 @@ fn declare_table(
                         .map(|(f, field)| if f.range_end { field } else { &f.path })
                         .map(|path| path.strip_prefix(OWN_COLUMN_PREFIX).unwrap_or(path))
                         .collect();
-                    return Ok(json!({ "limit": why, "lacks": lacks, "kept": kept }));
+                    return Ok(json!({ "limit": format!("{ACCOUNT_FULL}: {why}"), "lacks": lacks, "kept": kept }));
                 }
             }
             Ok(json!({ "created": false, "added": added, "kept": kept }))
@@ -4097,8 +4084,8 @@ fn declare_table(
                     InfinoError::AlreadyExists(_) => Ok(json!({ "created": false, "added": 0 })),
                     other => {
                         let why = other.to_string();
-                        match at_row_limit(&why) {
-                            true => Ok(json!({ "limit": why, "absent": true })),
+                        match says_account_full(&why) {
+                            true => Ok(json!({ "limit": format!("{ACCOUNT_FULL}: {why}"), "absent": true })),
                             false => Err(why),
                         }
                     }

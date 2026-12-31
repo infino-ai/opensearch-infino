@@ -222,7 +222,7 @@ public class InfinoRowLimitTests extends OpenSearchTestCase {
         IndexMetadata md = index("fresh", 1, BEFORE);
         for (int i = 0; i < 2; i++) {
             InfinoNative.InfinoException e = expectThrows(InfinoNative.InfinoException.class, () -> tables.ensure(md));
-            assertEquals(RestStatus.FORBIDDEN, e.status());
+            assertEquals(RestStatus.TOO_MANY_REQUESTS, e.status());
             assertTrue(e.getMessage(), e.getMessage().contains("account row limit reached"));
             assertEquals("os_fresh", tables.forRead(md));
         }

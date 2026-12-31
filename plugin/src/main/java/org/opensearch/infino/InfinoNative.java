@@ -727,12 +727,13 @@ public final class InfinoNative {
         }
 
         /**
-         * A declaration the hosted service refused (403) because the account
-         * stores as many rows as it may. A write is answered with it; a read
-         * goes on without what the table lacks ({@link InfinoTables#forRead}).
+         * A declaration the hosted service refused because the account is full
+         * ({@link InfinoNative#accountFull}). A write is answered with it, a 429
+         * as any write to a full account is; a read goes on without what the
+         * table lacks ({@link InfinoTables#forRead}).
          */
         static InfinoException atRowLimit(String message, Lacking lacking) {
-            return new InfinoException(message, RestStatus.FORBIDDEN, false, false, false, lacking);
+            return new InfinoException(message, RestStatus.TOO_MANY_REQUESTS, false, false, false, lacking);
         }
 
         /** What the table is left without when this is the row limit's refusal of its declaration, else null. */

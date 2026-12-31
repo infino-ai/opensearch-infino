@@ -29,9 +29,9 @@ import java.util.concurrent.atomic.AtomicInteger;
  * is noted in {@link #misplaced}.
  */
 final class RowLimitedService implements InvocationHandler {
-    /** What the service says at the limit, as the engine words it. */
-    static final String LIMIT =
-        "backend: schema: server returned 403: the key was refused for this call: account row limit reached: 10 of 10 rows stored";
+    /** What the bridge answers at the limit: its own words, then the service's as the engine gives them. */
+    static final String LIMIT = InfinoNative.ACCOUNT_FULL
+        + ": backend: schema: server returned 403: the key was refused for this call: account row limit reached: 10 of 10 rows stored";
     /** The calls that change a table's rows. */
     private static final Set<String> WRITES = Set.of(
         "infino_append_prepared",
