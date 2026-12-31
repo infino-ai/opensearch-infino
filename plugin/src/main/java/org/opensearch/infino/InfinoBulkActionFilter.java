@@ -2182,7 +2182,7 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
             // The wait for hosted reads may last the read window: not on the writer's thread.
             InfinoServices.fork(ThreadPool.Names.GENERIC, listener::onFailure, () -> {
                 for (IndexMetadata md : written) {
-                    InfinoNative.awaitVisible(tables.ensure(md));
+                    InfinoNative.awaitVisible(tables.forRead(md));
                 }
                 listener.onResponse(response);
             });
@@ -2203,7 +2203,7 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
             BulkItemResponse[] items = new BulkItemResponse[bulk.requests().size()];
             if (infino.size() == 1) {
                 IndexMetadata md = infino.values().iterator().next();
-                String table = tables.ensure(md);
+                String table = tableToWrite(tables, md, bulk.requests());
                 ShardId shardId = new ShardId(md.getIndex(), 0);
                 Waiter waiter = new Waiter(shardId, md.getIndex().getName(), stage(shardId, bulk.requests(), answered), items, start, listener);
                 writes.submit(table, waiter);
@@ -2226,7 +2226,7 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
                 BulkItemResponse[] part = new BulkItemResponse[slots.size()];
                 ActionListener<BulkResponse> partListener = slotted(bulk, concrete, slots, items, pending, start, listener);
                 try {
-                    String table = tables.ensure(md);
+                    String table = tableToWrite(tables, md, requests);
                     ShardId shardId = new ShardId(md.getIndex(), 0);
                     Waiter waiter = new Waiter(shardId, md.getIndex().getName(), stage(shardId, requests, partAnswered), part, start, partListener);
                     writes.submit(table, waiter);
@@ -2239,6 +2239,16 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
             log.warn("[infino] bulk failed", e);
             listener.onFailure(e);
         }
+    }
+
+    /**
+     * {@code md}'s table for a bulk of {@code requests}. One that only deletes
+     * needs no more of the table than a read does, so an account at its row
+     * limit still takes it, which is what frees the account's space.
+     */
+    static String tableToWrite(InfinoTables tables, IndexMetadata md, List<DocWriteRequest<?>> requests) {
+        boolean deletes = requests.stream().allMatch(request -> request.opType() == DocWriteRequest.OpType.DELETE);
+        return deletes ? tables.forRead(md) : tables.ensure(md);
     }
 
     private static void finish(BulkItemResponse[] items, long start, ActionListener<BulkResponse> listener) {

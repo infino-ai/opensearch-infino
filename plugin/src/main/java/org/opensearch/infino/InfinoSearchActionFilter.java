@@ -224,7 +224,7 @@ public class InfinoSearchActionFilter extends InfinoActionFilter {
                     if (md.getAliases().isEmpty()) {
                         continue; // no alias, so none that filters
                     }
-                    String table = InfinoPlugin.tables().ensure(md, ALIAS_CHECK_SHARD);
+                    String table = InfinoPlugin.tables().forRead(md, ALIAS_CHECK_SHARD);
                     filters.put(name, InfinoAliasFilter.of(state, names, md, resolved, table, now));
                 }
             } catch (Exception e) {
@@ -501,7 +501,7 @@ public class InfinoSearchActionFilter extends InfinoActionFilter {
                 metadataOf.put(infino.get(i), metadata.get(i));
             }
             Map<Index, String> tablesOf = new ConcurrentHashMap<>();
-            Function<Index, String> tableOf = index -> tablesOf.computeIfAbsent(index, i -> tables.ensure(metadataOf.get(i)));
+            Function<Index, String> tableOf = index -> tablesOf.computeIfAbsent(index, i -> tables.forRead(metadataOf.get(i)));
             // Each index is read under what the security plugin lets this user see
             // of it, and what a filtering alias the request reached it through keeps.
             long now = System.currentTimeMillis();
