@@ -20,6 +20,7 @@ import org.opensearch.action.update.UpdateRequest;
 import org.opensearch.action.update.UpdateResponse;
 import org.opensearch.cluster.ClusterChangedEvent;
 import org.opensearch.cluster.ClusterState;
+import org.opensearch.cluster.block.ClusterBlockLevel;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.lucene.uid.Versions;
@@ -138,8 +139,6 @@ public final class InfinoWriter {
     private static final int DELETED_VERSIONS_SWEEP_AT = 10_000;
     /** Primary term reported for every write; the table has no primary to fail over. */
     private static final long PRIMARY_TERM = InfinoDocumentVersion.PRIMARY_TERM;
-    /** The indices index state management keeps its locks, and its policies and progress, in. */
-    private static final Set<String> ISM_INDICES = Set.of(".opendistro-job-scheduler-lock", ".opendistro-ism-config");
     /** Appends to one table that may run at once; 0 or less means {@link #defaultAppends}. */
     private static final int MAX_CONCURRENT_APPENDS = Integer.getInteger("infino.batch.concurrency", 0);
     /** A table's next sequence number before its first flush on this node has read the highest the table holds. */
@@ -678,6 +677,8 @@ public final class InfinoWriter {
     /** The wait between reads of a table this node declared that the backend does not hold yet; {@link Thread#sleep} but in tests. */
     private final Pause pause;
     private final Map<String, Batch> batches = new ConcurrentHashMap<>();
+    /** What is kept of index state management's writes while the account is full, by table; only its own tables have an entry. */
+    private final Map<String, InfinoKeptWrites> kept = new ConcurrentHashMap<>();
 
     public InfinoWriter(ThreadPool threadPool) {
         this(
@@ -1167,7 +1168,7 @@ public final class InfinoWriter {
             // engine, which releases them whatever the outcome, or releases
             // them itself when it fails before that.
             try {
-                Applied applied = apply(table, batch, staged);
+                Applied applied = applyKeeping(table, batch, staged);
                 for (Staged s : staged) {
                     answer(s.waiter(), applied);
                 }
@@ -1295,6 +1296,163 @@ public final class InfinoWriter {
     }
 
     /**
+     * {@link #apply}, for a table of index state management one at a time and
+     * beside what is kept of its writes ({@link InfinoKeptWrites}): the kept
+     * rows are sent to the service first when they are due, or when the batch
+     * holds a write that is never kept: a person's request is answered by
+     * whether the account is full now, not by whether it was some seconds ago.
+     */
+    private Applied applyKeeping(String table, Batch batch, List<Staged> staged) {
+        ShardId shard = staged.isEmpty() ? null : staged.get(0).waiter().shardId();
+        if (shard == null || !InfinoKeptWrites.keepsFor(shard.getIndexName())) {
+            return apply(table, batch, staged, null);
+        }
+        InfinoKeptWrites keeping = kept.computeIfAbsent(table, InfinoKeptWrites::new);
+        keeping.turn.lock();
+        try {
+            try {
+                writeBack(keeping, shard, keeping.due() || staged.stream().anyMatch(InfinoWriter::holdsUnkeepable));
+            } catch (RuntimeException e) {
+                // They stay kept, and the batch is judged on its own; its prepared rows are released by apply.
+                log.debug("[infino] the kept writes to {} could not be written back", table, e);
+            }
+            try {
+                return apply(table, batch, staged, keeping);
+            } catch (InfinoNative.InfinoException e) {
+                if (e.fenced()) {
+                    keeping.drop("another node writes the table now");
+                }
+                throw e;
+            }
+        } finally {
+            writeBackLater(table, keeping, shard);
+            keeping.turn.unlock();
+        }
+    }
+
+    /** Whether a bulk holds an index write that is never kept, as its source alone tells: an update is judged once its document is made. */
+    private static boolean holdsUnkeepable(Staged staged) {
+        String index = staged.waiter().indexName();
+        return staged.waiter()
+            .outcomes()
+            .stream()
+            .map(Outcome::write)
+            .anyMatch(w -> w != null && w.source() != null && !InfinoKeptWrites.keeps(index, w.id(), w.source(), true));
+    }
+
+    /**
+     * Write {@code keeping}'s rows back when {@code due}, on the copy that kept
+     * them: once another copy writes the table, or the index was made again,
+     * they are dropped, since that writer started from the table. Nothing is
+     * sent while the cluster blocks writes, when this node may have been
+     * replaced without knowing. Under {@link InfinoKeptWrites#turn}.
+     */
+    private static void writeBack(InfinoKeptWrites keeping, ShardId shard, boolean due) {
+        if (!keeping.holds()) {
+            return;
+        }
+        ClusterService clusters = InfinoServices.clusterService();
+        Writer writer = clusters == null ? Writer.UNKNOWN : writer(clusters.state(), shard.getIndex());
+        if (!writer.here() || !keeping.keptAs(writer.allocation(), shard.getIndex().getUUID())) {
+            keeping.drop("this copy of the index no longer writes it");
+        } else if (due && (clusters == null || clusters.state().blocks().globalBlockedException(ClusterBlockLevel.WRITE) == null)) {
+            keeping.writeBack();
+        }
+    }
+
+    /** Try {@link #writeBack} again after {@link InfinoKeptWrites#RETRY_NANOS} while rows are kept, so they reach the table though no write follows. */
+    private void writeBackLater(String table, InfinoKeptWrites keeping, ShardId shard) {
+        if (!keeping.holds() || keeping.scheduled || InfinoServices.threadPool() == null) {
+            return;
+        }
+        keeping.scheduled = true;
+        InfinoServices.forkAfter(
+            InfinoPlugin.APPEND_POOL,
+            InfinoKeptWrites.RETRY_NANOS,
+            e -> keeping.scheduled = false, // the append pool is full: the next write tries again
+            () -> {
+                keeping.turn.lock();
+                try {
+                    keeping.scheduled = false;
+                    writeBack(keeping, shard, true);
+                } catch (RuntimeException e) {
+                    log.debug("[infino] the kept writes to {} could not be written back", table, e);
+                } finally {
+                    writeBackLater(table, keeping, shard);
+                    keeping.turn.unlock();
+                }
+            }
+        );
+    }
+
+    /**
+     * The documents among {@code ids} kept for {@code index}'s table by this
+     * node as the copy {@code allocation} that writes it
+     * ({@link InfinoKeptWrites#docs}); none on any other node.
+     */
+    Map<String, InfinoNative.Doc> keptDocs(String table, Index index, String allocation, Collection<String> ids) {
+        InfinoKeptWrites keeping = kept.get(table);
+        return keeping == null || !keeping.keptAs(allocation, index.getUUID()) ? Map.of() : keeping.docs(ids);
+    }
+
+    /**
+     * Keep the last writes of a batch the full account refused, those that
+     * may be kept and fit, and take them out of {@code refused}, so they are
+     * answered as written. {@code stored} is what the table itself holds of
+     * the batch's ids. A document the table could not take is not kept.
+     */
+    private static void keepRefused(
+        InfinoKeptWrites keeping,
+        ShardId shard,
+        String allocation,
+        String table,
+        Collection<Outcome> last,
+        Map<Outcome, String> merged,
+        Map<Outcome, List<String>> mergedIgnored,
+        Map<Outcome, String> mapped,
+        Map<Outcome, Written> written,
+        Map<String, InfinoNative.Stored> stored,
+        Map<String, InfinoNative.PreparedFailure> refused
+    ) {
+        for (Outcome o : last) {
+            String id = o.write().id();
+            InfinoNative.PreparedFailure failure = refused.get(id);
+            if (failure == null || !failure.accountFull()) {
+                continue;
+            }
+            Written w = written.get(o);
+            boolean update = merged.containsKey(o);
+            String source = update ? merged.get(o) : o.write().source();
+            String forTable = update ? InfinoMappedValues.framed(source, mapped.get(o)) : o.write().forTable();
+            List<String> ignored = update ? mergedIgnored.get(o) : o.write().ignored();
+            if (!InfinoKeptWrites.keeps(shard.getIndexName(), id, source, w.existed()) || InfinoNative.checkDoc(table, forTable, ignored) != null) {
+                continue;
+            }
+            Long replaces = stored.containsKey(id) ? stored.get(id).seq() : null;
+            if (keeping.keep(id, new InfinoKeptWrites.Row(source, forTable, ignored, w.seq(), w.version(), replaces), allocation, shard.getIndex().getUUID())) {
+                refused.remove(id);
+            }
+        }
+    }
+
+    /** What an append answers while rows are kept, without asking the service: every row refused as on a full account ({@link #keepRefused} takes those it may). */
+    private static Appended notAsked(List<Staged> staged, Collection<Outcome> last, Map<Outcome, Written> written) {
+        for (Staged s : staged) {
+            InfinoNative.freePrepared(s.prepared());
+        }
+        Map<String, InfinoNative.PreparedFailure> refused = new HashMap<>();
+        for (Outcome o : last) {
+            if (!o.write().deletes() && !written.get(o).deleted()) {
+                refused.put(
+                    o.write().id(),
+                    new InfinoNative.PreparedFailure(0, refused.size(), InfinoNative.ACCOUNT_FULL, false, RestStatus.TOO_MANY_REQUESTS, false, false, false)
+                );
+            }
+        }
+        return new Appended(refused, false, false);
+    }
+
+    /**
      * Write the batch: the rows of ids the table already holds replace
      * those rows in the same mutation as the append (so a failed write
      * leaves the old rows), ids whose last write is a delete are tombstoned
@@ -1309,7 +1467,7 @@ public final class InfinoWriter {
      * this fails before either, on the reads of the table that come first.
      * Releasing one twice corrupts the native heap.
      */
-    private Applied apply(String table, Batch batch, List<Staged> staged) {
+    private Applied apply(String table, Batch batch, List<Staged> staged, InfinoKeptWrites keeping) {
         Set<String> lookups = new HashSet<>();
         for (Staged s : staged) {
             for (Outcome o : s.waiter().outcomes()) {
@@ -1320,12 +1478,16 @@ public final class InfinoWriter {
         }
         Set<String> existed;
         Map<String, InfinoNative.Stored> stored;
+        // As the table holds them, without what is kept over it.
+        Map<String, InfinoNative.Stored> inTable;
+        String allocation;
         // The document each update's id stands at in the table, read for all the batch's updates at once.
         UpdateBases bases;
         boolean latest;
         long latestSet;
         try {
             Writer writer = writer(staged);
+            allocation = writer.allocation();
             // The appends running at once write one index ({@link #take}).
             String index = staged.isEmpty() ? null : staged.get(0).waiter().shardId().getIndex().getUUID();
             ShardId shard = staged.isEmpty() ? null : staged.get(0).waiter().shardId();
@@ -1336,7 +1498,8 @@ public final class InfinoWriter {
             // is checked against it) and version (each write counts on from it) of
             // each, in one probe.
             final boolean readLatest = latest;
-            stored = onceSeen(table, () -> InfinoNative.stored(table, lookups, readLatest), UNSEEN_TABLE_DELAYS_MS, pause);
+            inTable = onceSeen(table, () -> InfinoNative.stored(table, lookups, readLatest), UNSEEN_TABLE_DELAYS_MS, pause);
+            stored = keeping == null ? inTable : keeping.over(lookups, inTable);
             existed = stored.keySet();
             List<Write> writes = new ArrayList<>();
             for (Staged s : staged) {
@@ -1346,7 +1509,13 @@ public final class InfinoWriter {
                     }
                 }
             }
-            bases = updateBases(writes, existed, ids -> onceSeen(table, () -> InfinoNative.docsOf(table, ids, readLatest), UNSEEN_TABLE_DELAYS_MS, pause));
+            bases = updateBases(writes, existed, ids -> {
+                Map<String, InfinoNative.Doc> docs = onceSeen(table, () -> InfinoNative.docsOf(table, ids, readLatest), UNSEEN_TABLE_DELAYS_MS, pause);
+                if (keeping != null) {
+                    docs.putAll(keeping.docs(ids));
+                }
+                return docs;
+            });
         } catch (RuntimeException e) {
             // The handles never reached the engine: released here, once.
             for (Staged s : staged) {
@@ -1558,7 +1727,9 @@ public final class InfinoWriter {
         try {
             // Both paths release every handle: the engine does on the prepared
             // path, the folded path up front. Nothing after this may release one.
-            appended = folded ? appendFolded(table, staged, last.values(), merged, mergedIgnored, mapped, written, replaced) : appendPrepared(table, staged, written, replaced);
+            appended = keeping != null && keeping.holds() ? notAsked(staged, last.values(), written)
+                : folded ? appendFolded(table, staged, last.values(), merged, mergedIgnored, mapped, written, replaced)
+                : appendPrepared(table, staged, written, replaced);
         } finally {
             // A read after the write must see the table, not a prefetched copy.
             InfinoNative.forgetSources(table, last.keySet());
@@ -1566,6 +1737,9 @@ public final class InfinoWriter {
             InfinoReadWindow.committed(table, new HashSet<>(last.keySet()));
         }
         Map<String, InfinoNative.PreparedFailure> refused = appended.refused();
+        if (keeping != null && !appended.fenced()) {
+            keepRefused(keeping, staged.get(0).waiter().shardId(), allocation, table, last.values(), merged, mergedIgnored, mapped, written, inTable, refused);
+        }
         if (appended.fenced()) {
             // Another node took the table over partway through the append. What landed is
             // answered as written, so a client does not store an auto-id document twice;
@@ -1612,6 +1786,9 @@ public final class InfinoWriter {
                     noteFenced(batch, failed);
                     log.warn("[infino] the batch's writes to {} committed, its deletes did not", table, failed);
                     return new Applied(refused, written, Set.copyOf(tombstones), failed);
+                }
+                if (keeping != null) {
+                    keeping.remove(tombstones);
                 }
                 if (latest) {
                     readsCaughtUp(batch, latestSet);
@@ -1690,6 +1867,7 @@ public final class InfinoWriter {
      * sequence number afresh.
      */
     void forget(String table) {
+        kept.remove(table);
         stopReadingLatestOf(table);
         Batch batch = batches.get(table);
         if (batch == null) {
@@ -2005,7 +2183,7 @@ public final class InfinoWriter {
             // Refused for what it carries, or too large for the node's memory budget however long it waits: a 400.
             return new BulkItemResponse.Failure(index, id, refused(f.reason()), RestStatus.BAD_REQUEST);
         }
-        if (f.status() == RestStatus.TOO_MANY_REQUESTS && ISM_INDICES.contains(index)) {
+        if (f.status() == RestStatus.TOO_MANY_REQUESTS && InfinoKeptWrites.keepsFor(index)) {
             // Index state management sends a write answered with a rejected execution again
             // for ever, without a pause once its few retries are used up. It gives up at
             // once on any other 429, and comes back at the job's next run.

@@ -191,7 +191,7 @@ public class InfinoMultiGetActionFilter implements ActionFilter {
                 Exception failed = layout.failed()[i];
                 IndexMetadata md = failed == null ? layout.indices().get(item.index()) : null;
                 boolean shardMode = md != null && InfinoPlugin.inShardMode(md.getSettings());
-                if (md != null && (shardMode || InfinoGetActionFilter.proxyReadsAtWriter())) {
+                if (md != null && (shardMode || InfinoGetActionFilter.proxyReadsAtWriter(md))) {
                     InfinoGetActionFilter.Route route = InfinoGetActionFilter.route(
                         state,
                         shardMode ? InfinoGetActionFilter.shardOf(md, item.id(), item.routing()) : new ShardId(md.getIndex(), 0)
