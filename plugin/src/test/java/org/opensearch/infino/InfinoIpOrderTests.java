@@ -90,6 +90,8 @@ public class InfinoIpOrderTests extends OpenSearchTestCase {
     /** The id of the document with {@link #SEVERAL}, and of the one with no address. */
     private static final String SEVERAL_ID = "several";
     private static final String NONE_ID = "none";
+    /** What an IPv4 address starts with when written as an IPv6 one. */
+    private static final byte[] IPV4_MAPPED = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, (byte) 0xff, (byte) 0xff };
 
     @Override
     public void setUp() throws Exception {
@@ -224,6 +226,9 @@ public class InfinoIpOrderTests extends OpenSearchTestCase {
             byte[] address = new byte[16];
             for (int i = 0; i < address.length; i++) {
                 address[i] = randomFrom((byte) 0, (byte) 0, (byte) 0, (byte) 1, (byte) 0xff, randomByte());
+            }
+            if (Arrays.equals(address, 0, IPV4_MAPPED.length, IPV4_MAPPED, 0, IPV4_MAPPED.length)) {
+                address[10] = 0; // a block of an IPv4-mapped address is refused, as stock refuses it
             }
             int bits = randomIntBetween(0, 96);
             String block = spellings(address).get(0) + "/" + bits;
