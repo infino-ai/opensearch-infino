@@ -1034,6 +1034,30 @@ public class InfinoWriterTests extends OpenSearchTestCase {
     }
 
     /**
+     * A 429 to the indices of index state management carries no rejected
+     * execution, which it would send again for ever; any other index's does.
+     */
+    public void testIndexStateManagementIsNotToldToSendAgainForEver() {
+        InfinoNative.PreparedFailure full = new InfinoNative.PreparedFailure(
+            0,
+            0,
+            InfinoNative.ACCOUNT_FULL,
+            false,
+            RestStatus.TOO_MANY_REQUESTS,
+            false,
+            false,
+            false
+        );
+        for (String index : List.of(".opendistro-job-scheduler-lock", ".opendistro-ism-config", "logs")) {
+            BulkItemResponse.Failure failure = InfinoWriter.notTaken(index, "a", full);
+            assertEquals(RestStatus.TOO_MANY_REQUESTS, failure.getStatus());
+            assertEquals(RestStatus.TOO_MANY_REQUESTS, ExceptionsHelper.status(failure.getCause()));
+            assertTrue(failure.getMessage(), failure.getMessage().contains(InfinoNative.ACCOUNT_FULL));
+            assertEquals(index, "logs".equals(index), failure.getCause() instanceof OpenSearchRejectedExecutionException);
+        }
+    }
+
+    /**
      * A bulk to a full hosted account: each document is answered 429, which a
      * client sends again, with the service's reason and no word of a request
      * rate, and the bulk's delete is sent all the same, since the service

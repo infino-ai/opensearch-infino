@@ -138,6 +138,8 @@ public final class InfinoWriter {
     private static final int DELETED_VERSIONS_SWEEP_AT = 10_000;
     /** Primary term reported for every write; the table has no primary to fail over. */
     private static final long PRIMARY_TERM = InfinoDocumentVersion.PRIMARY_TERM;
+    /** The indices index state management keeps its locks, and its policies and progress, in. */
+    private static final Set<String> ISM_INDICES = Set.of(".opendistro-job-scheduler-lock", ".opendistro-ism-config");
     /** Appends to one table that may run at once; 0 or less means {@link #defaultAppends}. */
     private static final int MAX_CONCURRENT_APPENDS = Integer.getInteger("infino.batch.concurrency", 0);
     /** A table's next sequence number before its first flush on this node has read the highest the table holds. */
@@ -2002,6 +2004,12 @@ public final class InfinoWriter {
         if (f.status() == null || f.neverFits()) {
             // Refused for what it carries, or too large for the node's memory budget however long it waits: a 400.
             return new BulkItemResponse.Failure(index, id, refused(f.reason()), RestStatus.BAD_REQUEST);
+        }
+        if (f.status() == RestStatus.TOO_MANY_REQUESTS && ISM_INDICES.contains(index)) {
+            // Index state management sends a write answered with a rejected execution again
+            // for ever, without a pause once its few retries are used up. It gives up at
+            // once on any other 429, and comes back at the job's next run.
+            return new BulkItemResponse.Failure(index, id, new InfinoNative.InfinoException("[infino] " + f.reason(), f.status()), f.status());
         }
         Exception cause = f.overBudget()
             ? new OpenSearchRejectedExecutionException("[infino] the node's memory budget (infino.connection.memory_budget) had no room for the write; send it again: " + f.reason())
