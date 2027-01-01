@@ -183,16 +183,19 @@ public class InfinoTermsMetricOrderTests extends OpenSearchTestCase {
     /**
      * A level of more groups than are picked from, over a table too large to read, is sorted by the window statement as the picked ones are,
      * a group with no values as 0 or -Infinity, and the same search does not read its groups again to pick from.
+     * The table has more rows than are grouped here without a statement.
      */
     public void testALevelOfManyGroupsSortsAlikeAndReadsThemOnce() {
         String table = "terms_metric_order_" + randomAlphaOfLength(8).toLowerCase(Locale.ROOT);
-        int groups = InfinoAggregationProcessor.MAX_WALKED_ROWS + 1;
-        String[] ids = new String[groups];
-        String[] sources = new String[groups];
-        for (int i = 0; i < groups; i++) {
-            ids[i] = Integer.toString(i);
+        int groups = 1_001;
+        int rows = groups * (InfinoAggregationProcessor.MAX_WALKED_ROWS / groups + 1);
+        String[] ids = new String[rows];
+        String[] sources = new String[rows];
+        for (int row = 0; row < rows; row++) {
+            int i = row % groups;
+            ids[row] = Integer.toString(row);
             // Every value is negative, so an empty sum is the greatest and an empty max the least.
-            sources[i] = String.format(Locale.ROOT, i == 7 ? "{\"tag\":\"g%04d\"}" : "{\"tag\":\"g%04d\",\"n\":%d}", i, -1 - i);
+            sources[row] = String.format(Locale.ROOT, i == 7 ? "{\"tag\":\"g%04d\"}" : "{\"tag\":\"g%04d\",\"n\":%d}", i, -1 - i);
         }
         InfinoSqlStatements statements = new InfinoSqlStatements();
         Logger logger = LogManager.getLogger(InfinoNative.class);
@@ -202,7 +205,7 @@ public class InfinoTermsMetricOrderTests extends OpenSearchTestCase {
         try {
             InfinoNative.dropTable(table);
             InfinoNative.ensureTable(table, "{\"properties\":{\"tag\":{\"type\":\"keyword\"},\"n\":{\"type\":\"long\"}}}");
-            assertEquals(groups, InfinoNative.indexBatch(table, ids, sources, groups).ok());
+            assertEquals(rows, InfinoNative.indexBatch(table, ids, sources, rows).ok());
             for (int search = 0; search < 2; search++) {
                 assertEquals(List.of("g0007", "g0000"), topTwo(table, AggregationBuilders.sum("v").field("n")));
                 assertEquals(List.of("g0000", "g0001"), topTwo(table, AggregationBuilders.max("v").field("n")));

@@ -801,6 +801,36 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
         }
     }
 
+    /** Terms under a level, of more groups than are ranked in Java, are read for that once: the same search again goes straight to its window statement. */
+    public void testTooManyGroupsUnderALevelAreReadOnce() {
+        String table = "under_groups_many";
+        int rows = InfinoAggregationProcessor.MAX_WALKED_ROWS + 1_000;
+        String past = " LIMIT " + (InfinoAggregationProcessor.MAX_WALKED_ROWS + 1);
+        InfinoNative.dropTable(table);
+        try {
+            InfinoNative.ensureTable(table, "{\"properties\":{\"g\":{\"type\":\"keyword\"},\"k\":{\"type\":\"keyword\"},\"n\":{\"type\":\"long\"}}}");
+            String[] ids = IntStream.range(0, rows).mapToObj(Integer::toString).toArray(String[]::new);
+            assertEquals(rows, InfinoNative.indexBatch(table, ids, IntStream.range(0, rows).mapToObj(i -> "{\"g\":\"g" + i % FEW + "\",\"k\":\"k" + i + "\",\"n\":" + i + "}").toArray(String[]::new), rows).ok());
+            // The metric beside the terms keeps the two levels from being read as one (levelsTogether).
+            SearchSourceBuilder source = searching(
+                QueryBuilders.matchAllQuery(),
+                AggregationBuilders.terms("g").field("g").subAggregation(AggregationBuilders.max("most").field("n")).subAggregation(AggregationBuilders.terms("k").field("k").size(3))
+            );
+            List<String> answers = new ArrayList<>();
+            List<Long> reads = new ArrayList<>();
+            for (int search = 0; search < 2; search++) {
+                InfinoSqlStatements statements = new InfinoSqlStatements();
+                withStatements(statements, () -> answers.add(shown(search(List.of(table), source))));
+                reads.add(statements.sql.stream().filter(sql -> sql.contains("\"k\"") && sql.contains("GROUP BY") && sql.contains(past)).count());
+                assertTrue(statements.sql.toString(), statements.sql.stream().anyMatch(sql -> sql.contains("ROW_NUMBER() OVER (PARTITION BY")));
+            }
+            assertEquals(List.of(1L, 0L), reads);
+            assertEquals(answers.get(0), answers.get(1));
+        } finally {
+            InfinoNative.dropTable(table);
+        }
+    }
+
     /** A term counts the documents outside the bounds of the histogram under it, which are in none of its buckets. */
     public void testATermCountsWhatTheBoundsUnderItLeaveOut() {
         Terms level = search(QueryBuilders.matchAllQuery(), AggregationBuilders.terms("level").field("few").subAggregation(AggregationBuilders.histogram("n").field("n").interval(1).minDocCount(1).hardBounds(new DoubleBounds(10.0, 20.0)))).get("level");

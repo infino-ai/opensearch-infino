@@ -12,9 +12,13 @@ import org.opensearch.common.network.NetworkAddress;
 
 import java.net.Inet4Address;
 import java.net.InetAddress;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Locale;
+import java.util.function.IntPredicate;
+import java.util.stream.Collectors;
 
 /**
  * An {@code ip} field's addresses, compared as stock compares them. Stock
@@ -25,11 +29,12 @@ import java.util.Locale;
  *
  * <p>The table keeps each address in the one spelling stock prints it in
  * ({@link #canonical}), so a term or terms compares that spelling. A CIDR
- * block compares a key the statement computes from the text ({@link #key}):
- * the 16 bytes as 32 lowercase hex digits, which compare as text in the
- * order the bytes compare as numbers, so a block is a range of keys.
+ * block is a pattern of its addresses' text ({@link #blockPattern}), or, too
+ * narrow for one, a range of the keys the statement computes from the text
+ * ({@link #key}): the 16 bytes as 32 lowercase hex digits, which compare as
+ * text in the order the bytes compare as numbers.
  *
- * <p>Every range, sort and key order on the field compares the same key, so
+ * <p>Every range, sort and key order on the field compares that key, so
  * addresses order as stock orders them: as numbers, an IPv4 address as its
  * IPv4-mapped IPv6 address, where text would put {@code 1.0.179.100} before
  * {@code 1.0.6.192}. A query's address becomes the same digits
@@ -47,6 +52,14 @@ final class InfinoIp {
 
     /** The bits of an IPv4 address's 16-byte form before its own 32: its prefix length there is 96 more. */
     private static final int MAPPED_BITS = 96;
+
+    /** An address of the IPv4-mapped range, which a block of no more bits than that range's holds all of or none. */
+    private static final String MAPPED_ADDRESS = "0.0.0.0";
+
+    private static final int GROUP_BITS = 16;
+    private static final int NIBBLE_BITS = 4;
+    private static final int GROUP_DIGITS = GROUP_BITS / NIBBLE_BITS;
+    private static final String HEX_DIGIT = "[0-9a-f]";
 
     /** The hex digits of one address's 16 bytes. */
     private static final int KEY_DIGITS = 32;
@@ -97,13 +110,92 @@ final class InfinoIp {
         Tuple<InetAddress, Integer> parsed = InetAddresses.parseCidr(block);
         byte[] low = InetAddressPoint.encode(parsed.v1());
         byte[] high = low.clone();
-        int bits = parsed.v2() + (parsed.v1() instanceof Inet4Address ? MAPPED_BITS : 0);
+        int bits = blockBits(parsed);
         for (int i = 0; i < low.length; i++, bits -= Byte.SIZE) {
             int keep = bits >= Byte.SIZE ? 0xff : bits <= 0 ? 0 : 0xff << (Byte.SIZE - bits) & 0xff;
             low[i] = (byte) (low[i] & keep);
             high[i] = (byte) (high[i] | ~keep);
         }
         return new String[] { HEX.formatHex(low), HEX.formatHex(high) };
+    }
+
+    /** How many bits of an address's 16-byte form the parsed block fixes. */
+    private static int blockBits(Tuple<InetAddress, Integer> parsed) {
+        return parsed.v2() + (parsed.v1() instanceof Inet4Address ? MAPPED_BITS : 0);
+    }
+
+    /**
+     * A regular expression the text of an address matches when the address
+     * lies in the IPv6 CIDR block {@code block}, in any spelling the table
+     * holds one in ({@link #key}). Null for a block of more than
+     * {@link #MAPPED_BITS} bits: an IPv4 tail may spell the groups it fixes.
+     *
+     * <p>A block fixes the first groups of an address. A text spells them
+     * all before any {@code ::}, or some of them before it, the rest being
+     * zeros it stands for and then groups written after it, which their
+     * number places. An IPv4 address, whose groups are the mapped prefix's,
+     * is in a block over that prefix whatever it is.
+     */
+    static String blockPattern(String block) {
+        int bits = blockBits(InetAddresses.parseCidr(block));
+        if (bits > MAPPED_BITS) {
+            return null;
+        }
+        String low = blockKeys(block)[0];
+        List<String> fixed = new ArrayList<>();
+        for (int bit = 0; bit < bits; bit += GROUP_BITS) {
+            int at = bit / NIBBLE_BITS;
+            fixed.add(groupPattern(low.substring(at, at + GROUP_DIGITS), Math.min(GROUP_BITS, bits - bit)));
+        }
+        IntPredicate mayBeZero = group -> low.startsWith("0".repeat(GROUP_DIGITS), group * GROUP_DIGITS);
+        int free = GROUPS - fixed.size();
+        List<String> spellings = new ArrayList<>();
+        spellings.add(fixed.stream().map(group -> group + ":").collect(Collectors.joining()));
+        for (int before = 0; before < fixed.size(); before++) {
+            String head = before == 0 ? "::" : String.join(":", fixed.subList(0, before)) + "::";
+            int after = before;
+            while (after < fixed.size() && mayBeZero.test(after)) {
+                after++;
+                if (after < fixed.size()) {
+                    // The zeros end inside the fixed groups: the groups after them are the rest, to the last.
+                    spellings.add(head + String.join(":", fixed.subList(after, fixed.size())) + ":" + groupsPattern(free, free) + "$");
+                }
+            }
+            if (after == fixed.size()) {
+                spellings.add(head + "(?:" + groupsPattern(1, free) + ")?$");
+            }
+        }
+        if (inBlock(MAPPED_ADDRESS, block)) {
+            spellings.add("[0-9.]+$");
+        }
+        return "(?i)^(?:" + String.join("|", spellings) + ")";
+    }
+
+    /** The texts of one group whose first {@code bits} are those of the four hex digits {@code low}: any number of its leading zeros left out. */
+    private static String groupPattern(String low, int bits) {
+        List<String> digits = new ArrayList<>(GROUP_DIGITS);
+        for (int i = 0; i < GROUP_DIGITS; i++) {
+            int free = NIBBLE_BITS - Math.max(0, Math.min(NIBBLE_BITS, bits - i * NIBBLE_BITS));
+            int first = Character.digit(low.charAt(i), 1 << NIBBLE_BITS);
+            StringBuilder values = new StringBuilder();
+            for (int value = first; value < first + (1 << free); value++) {
+                values.append(Character.forDigit(value, 1 << NIBBLE_BITS));
+            }
+            digits.add(free == 0 ? values.toString() : free == NIBBLE_BITS ? HEX_DIGIT : "[" + values + "]");
+        }
+        List<String> texts = new ArrayList<>(GROUP_DIGITS);
+        texts.add(String.join("", digits));
+        for (int left = 1; left < GROUP_DIGITS && low.charAt(left - 1) == '0'; left++) {
+            texts.add(String.join("", digits.subList(left, GROUP_DIGITS)));
+        }
+        return texts.size() == 1 ? texts.get(0) : "(?:" + String.join("|", texts) + ")";
+    }
+
+    /** The texts of {@code least} to {@code most} whole groups, the last two of which an IPv4 tail may spell. */
+    private static String groupsPattern(int least, int most) {
+        String group = HEX_DIGIT + "{1," + GROUP_DIGITS + "}";
+        String tail = "(?:" + group + ":){" + Math.max(0, least - 2) + "," + (most - 2) + "}[0-9]+\\.[0-9.]+";
+        return "(?:(?:" + group + ":){" + (least - 1) + "," + (most - 1) + "}" + group + "|" + tail + ")";
     }
 
     /**

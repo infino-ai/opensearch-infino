@@ -1666,11 +1666,12 @@ public final class InfinoSearch {
         // A page the hit statement would read, over a table whose statistics
         // rule out every row the query keeps (InfinoNative#mayMatch): it has
         // no hit and a total of 0, and neither is planned. A search over many
-        // daily indices reads such a page from most of them.
+        // daily indices reads such a page from most of them. The conditions
+        // beside a text clause hold for every row it is read through, so they
+        // rule a page out as they do without one.
         boolean ruledOut = plan.vector() == null
             && size > 0
             && !(bareRanked(plan) && !numbered)
-            && q.principal() == null
             && !InfinoQueryTranslator.ALL.equals(q.where())
             && !InfinoNative.mayMatch(plan.table(), q.where());
         // The page's order needs no sequence number, version, score or later page here.

@@ -14,6 +14,7 @@ import org.opensearch.core.index.Index;
 import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.infino.InfinoAggregationProcessor.KeyKind;
+import org.opensearch.infino.InfinoAggregationProcessor.Listed;
 import org.opensearch.infino.InfinoAggregationProcessor.MetricKind;
 import org.opensearch.infino.InfinoAggregationProcessor.WalkedKey;
 import org.opensearch.infino.InfinoAggregationProcessor.WalkedMetric;
@@ -994,6 +995,44 @@ public class InfinoWalkedGroupsTests extends OpenSearchTestCase {
         assertEquals(agg + " " + query, answers[1].<MultiBucketsAggregation>get("a"), walked);
     }
 
+    /** So are the levels and metrics under such a field, or it under others, and terms under an include or exclude, or in the order of a metric. */
+    public void testFilteredAndOrderedTermsAreGroupedFromTheRowsAsByTheStatement() {
+        InfinoServices.namedWriteableRegistry(new NamedWriteableRegistry(new SearchModule(Settings.EMPTY, List.of()).getNamedWriteables()));
+        withTable(() -> {
+            String[] tags = { "", "\"tag\":\"a\",", "\"tag\":[\"a\",\"b\",\"a\"],", "\"tag\":[\"d\",\"b\",\"c\"]," };
+            index(
+                120,
+                i -> tags[i % 4] + (i % 11 == 0 ? "" : "\"ip\":\"10.0.0." + i % 5 + "\",") + (i % 7 == 0 ? "" : "\"n\":" + i % 13 + ",") + "\"flag\":" + (i % 2 == 0)
+            );
+            Map<String, List<IncludeExclude>> filters = Map.of(
+                "tag",
+                List.of(new IncludeExclude(new String[] { "a", "c" }, new String[] { "c" }), new IncludeExclude("[ab]", null)),
+                "ip",
+                List.of(new IncludeExclude(new String[] { "::ffff:10.0.0.1", "10.0.0.4" }, null)),
+                "n",
+                List.of(new IncludeExclude(new long[] { 1, 2, 12 }, null), new IncludeExclude(null, new long[] { 1 })),
+                "flag",
+                List.of(new IncludeExclude(new String[] { "true" }, null))
+            );
+            filters.forEach((field, kept) -> {
+                List<IncludeExclude> each = new ArrayList<>(kept);
+                each.add(null);
+                for (IncludeExclude filter : each) {
+                    for (BucketOrder order : List.of(BucketOrder.count(false), BucketOrder.aggregation("s", false), BucketOrder.aggregation("t.avg", true))) {
+                        for (String other : List.of("tag", "ip")) {
+                            for (boolean above : new boolean[] { true, false }) {
+                                TermsAggregationBuilder own = AggregationBuilders.terms(above ? "a" : "b").field(field).size(2).order(order).includeExclude(filter);
+                                own.subAggregation(AggregationBuilders.sum("s").field("n")).subAggregation(AggregationBuilders.stats("t").field("n"));
+                                TermsAggregationBuilder beside = AggregationBuilders.terms(above ? "b" : "a").field(other).size(3);
+                                isTheStatementsAnswer(above ? own.subAggregation(beside) : beside.subAggregation(own));
+                            }
+                        }
+                    }
+                }
+            });
+        });
+    }
+
     /** Terms levels under others are grouped from the rows as by the statement: counts, order, metrics and what the size leaves out. */
     public void testNestedTermsAreGroupedFromTheRowsAsByTheStatement() {
         // A cardinality's sketch is read back through the plugin's registry, as on a node.
@@ -1323,6 +1362,13 @@ public class InfinoWalkedGroupsTests extends OpenSearchTestCase {
         return row;
     }
 
+    /** The groups of a field kept in {@code column} (null for one with no such column) and {@code list}. */
+    private static List<Map<String, Object>> termsOfValues(List<Map<String, Object>> rows, String column, String list) {
+        WalkedKey key = new WalkedKey("value", null, null, new Listed(column, list), null);
+        List<Map<String, Object>> each = InfinoAggregationProcessor.perValue(rows, List.of(key));
+        return each == null ? null : InfinoAggregationProcessor.termsOfRows(each, key, false, List.of());
+    }
+
     public void testValuesCountEachDocumentOnceInEachOfItsValuesGroups() {
         List<Map<String, Object>> rows = List.of(
             doc("a", null),
@@ -1333,20 +1379,20 @@ public class InfinoWalkedGroupsTests extends OpenSearchTestCase {
             doc(null, Arrays.asList("c", null))
         );
         // A document counts once per distinct value, its list's when it has one; with no value it is in no group.
-        Map<String, Map<String, Object>> present = byKey(InfinoAggregationProcessor.termsOfValues(rows, "t", "t[]"));
+        Map<String, Map<String, Object>> present = byKey(termsOfValues(rows, "t", "t[]"));
         assertEquals(3, present.size());
         assertEquals(2, present.get("a").get("doc_count"));
         assertEquals(2, present.get("b").get("doc_count"));
         assertEquals(1, present.get("c").get("doc_count"));
         // A field kept in its list alone: a document with no list unnests to no row.
         Map<String, Map<String, Object>> listOnly = byKey(
-            InfinoAggregationProcessor.termsOfValues(List.of(doc(null, List.of("a")), doc("ignored", null)), null, "t[]")
+            termsOfValues(List.of(doc(null, List.of("a")), doc("ignored", null)), null, "t[]")
         );
         assertEquals(1, listOnly.size());
         assertEquals(1, listOnly.get("a").get("doc_count"));
         // Integer values group by value, as read.
         Map<String, Map<String, Object>> numbers = byKey(
-            InfinoAggregationProcessor.termsOfValues(List.of(doc(null, List.of(1, 2)), doc(1, null)), "t", "t[]")
+            termsOfValues(List.of(doc(null, List.of(1, 2)), doc(1, null)), "t", "t[]")
         );
         assertEquals(2, numbers.get("1").get("doc_count"));
         assertEquals(1, numbers.get("2").get("doc_count"));
@@ -1354,12 +1400,12 @@ public class InfinoWalkedGroupsTests extends OpenSearchTestCase {
 
     public void testValuesTheStatementMustGroupAreLeftToIt() {
         // A float value, whose zeros and NaNs a statement may group apart.
-        assertNull(InfinoAggregationProcessor.termsOfValues(List.of(doc(null, List.of(1.5))), "t", "t[]"));
-        assertNull(InfinoAggregationProcessor.termsOfValues(List.of(doc(1.5, null)), "t", "t[]"));
+        assertNull(termsOfValues(List.of(doc(null, List.of(1.5))), "t", "t[]"));
+        assertNull(termsOfValues(List.of(doc(1.5, null)), "t", "t[]"));
         // A list column that does not read as a list.
         Map<String, Object> notAList = doc(null, null);
         notAList.put("t[]", "a");
-        assertNull(InfinoAggregationProcessor.termsOfValues(List.of(notAList), "t", "t[]"));
+        assertNull(termsOfValues(List.of(notAList), "t", "t[]"));
     }
 
     /** One row of the parent column {@code p} and the child column {@code c}. */

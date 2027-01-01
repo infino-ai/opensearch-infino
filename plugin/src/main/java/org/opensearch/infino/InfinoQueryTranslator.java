@@ -4233,14 +4233,22 @@ final class InfinoQueryTranslator {
      * an IPv4 address as four decimal octets, so an IPv4 block is a prefix
      * of that text: its whole octets as written, then a partial octet as the
      * values it allows. An IPv6 address has no such prefix in its text
-     * (zeros are compressed), so an IPv6 block compares each address's key
-     * ({@link InfinoIp#key}) to the keys the block spans; an IPv4 address
-     * keys as its IPv4-mapped form, so a block over that range finds it.
+     * (zeros are compressed), so an IPv6 block is a pattern of the spellings
+     * of its addresses ({@link InfinoIp#blockPattern}). A block too narrow for
+     * one compares each address's key ({@link InfinoIp#key}) to the keys the
+     * block spans, an expression of several thousand characters that every
+     * table's statement is planned with. An IPv4 address reads as its
+     * IPv4-mapped form either way, so a block over that range finds it.
      */
     static Function<String, String> cidr(String block) {
         // A malformed block is refused with stock's message.
         Tuple<InetAddress, Integer> parsed = InetAddresses.parseCidr(block);
         if (!(parsed.v1() instanceof Inet4Address)) {
+            String pattern = InfinoIp.blockPattern(block);
+            if (pattern != null) {
+                String lit = literal(pattern);
+                return v -> "regexp_like(" + v + ", " + lit + ")";
+            }
             String[] keys = InfinoIp.blockKeys(block);
             String between = " BETWEEN '" + keys[0] + "' AND '" + keys[1] + "'";
             return v -> "(" + InfinoIp.key(v) + between + ")";
