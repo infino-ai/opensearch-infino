@@ -332,6 +332,28 @@ public class InfinoRowLimitTests extends OpenSearchTestCase {
         assertEquals(DOCS, total(search(new SearchSourceBuilder(), md)));
     }
 
+    /** A sort on a field the table lacks, of a type stock makes no unmapped field of, sorts every hit as missing. */
+    public void testASortOnALackedFieldOfAnyTypeSortsEveryHitAsMissing() {
+        grown("grown");
+        IndexMetadata md = index(
+            "grown",
+            2,
+            BEFORE + ",\"u\":{\"type\":\"unsigned_long\"},\"words\":{\"type\":\"token_count\",\"analyzer\":\"standard\"}"
+                + ",\"same\":{\"type\":\"constant_keyword\",\"value\":\"x\"}"
+        );
+        service.full = true;
+        Map<String, Object> missing = new LinkedHashMap<>();
+        missing.put("u", Long.MAX_VALUE);
+        missing.put("words", (long) Integer.MAX_VALUE);
+        missing.put("same", null);
+        missing.forEach((field, value) -> {
+            SearchHit[] hits = search(new SearchSourceBuilder().sort(field, SortOrder.ASC).sort("n", SortOrder.DESC), md).getHits().getHits();
+            assertEquals(field, List.of("d2", "d1", "d0"), Arrays.stream(hits).map(SearchHit::getId).toList());
+            Object sorted = hits[0].getSortValues()[0];
+            assertEquals(field, value, sorted instanceof Number number ? (Object) number.longValue() : sorted);
+        });
+    }
+
     /** SQL reads an index with no table as an empty one; a statement over it and another index says why it is not served. */
     public void testSqlOverATableThatDoesNotExist() {
         IndexMetadata held = grown("held");

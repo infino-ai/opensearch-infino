@@ -1062,7 +1062,7 @@ public final class InfinoSearch {
             String lacked = c == null ? InfinoNative.lackedType(table, fs.getFieldName()) : null;
             if (lacked != null) {
                 // Mapped, and no row has a value: the table waits for its column (InfinoNative#readWithout).
-                out.add(unmappedSort(fs, "scaled_float".equals(lacked) ? "double" : lacked, "sort" + out.size(), nowMillis));
+                out.add(unmappedSort(fs, lackedSortType(lacked), "sort" + out.size(), nowMillis));
                 continue;
             }
             // A field the index maps but the table keeps no column of has values
@@ -1117,6 +1117,22 @@ public final class InfinoSearch {
             }
             sorts.set(i, s.selectedAs(alias));
         }
+    }
+
+    /**
+     * The type a sort on a mapped field of type {@code lacked}, whose column
+     * the table waits for, is read as by {@link #unmappedSort}: itself, but
+     * for the types stock makes no unmapped field of, each of which sorts as
+     * the type its column holds.
+     */
+    private static String lackedSortType(String lacked) {
+        return switch (lacked) {
+            case "scaled_float" -> "double";
+            case "unsigned_long" -> "long";
+            case "token_count" -> "integer";
+            case "constant_keyword" -> "keyword";
+            default -> lacked;
+        };
     }
 
     /**
