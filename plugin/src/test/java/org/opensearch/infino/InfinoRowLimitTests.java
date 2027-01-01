@@ -5,12 +5,19 @@
 package org.opensearch.infino;
 
 import org.opensearch.Version;
+import org.opensearch.action.DocWriteRequest;
+import org.opensearch.action.bulk.BulkItemResponse;
+import org.opensearch.action.bulk.BulkRequest;
+import org.opensearch.action.bulk.BulkResponse;
 import org.opensearch.action.delete.DeleteRequest;
 import org.opensearch.action.index.IndexRequest;
 import org.opensearch.action.search.SearchResponse;
+import org.opensearch.action.update.UpdateRequest;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
+import org.opensearch.core.concurrency.OpenSearchRejectedExecutionException;
 import org.opensearch.core.index.Index;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.index.query.QueryBuilder;
@@ -28,11 +35,14 @@ import org.opensearch.test.OpenSearchTestCase;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Reads on a hosted account at its row limit, where the service refuses to
@@ -243,6 +253,83 @@ public class InfinoRowLimitTests extends OpenSearchTestCase {
             InfinoNative.InfinoException.class,
             () -> InfinoBulkActionFilter.tableToWrite(tables, md, List.of(delete, new IndexRequest("grown").id("d9").source("n", 9)))
         );
+    }
+
+    /** Serve {@code requests}, a bulk over {@code indices}, and give its items. */
+    private BulkItemResponse[] bulk(List<DocWriteRequest<?>> requests, IndexMetadata... indices) {
+        BulkRequest bulk = new BulkRequest();
+        requests.forEach(bulk::add);
+        Map<String, IndexMetadata> infino = new LinkedHashMap<>();
+        for (IndexMetadata md : indices) {
+            infino.put(md.getIndex().getName(), md);
+        }
+        AtomicReference<BulkResponse> answered = new AtomicReference<>();
+        AtomicReference<Exception> failed = new AtomicReference<>();
+        InfinoBulkActionFilter.serve(
+            bulk,
+            requests.stream().map(DocWriteRequest::index).toList(),
+            infino,
+            new BulkItemResponse[requests.size()],
+            new InfinoWriter(() -> Runnable::run, 100, Long.MAX_VALUE),
+            tables,
+            ActionListener.wrap(answered::set, failed::set)
+        );
+        assertNull(String.valueOf(failed.get()), failed.get());
+        return answered.get().getItems();
+    }
+
+    /** A bulk that writes and deletes, over a table that lacks a field of the mapping: its deletes remove rows, and each write is answered 429 in its own slot. */
+    public void testABulkThatWritesTooStillDeletes() {
+        IndexMetadata md = grown("grown");
+        IndexMetadata other = grown("other");
+        IndexMetadata fresh = index("fresh", 1, BEFORE);
+        service.full = true;
+        for (List<IndexMetadata> indices : List.of(List.of(md), List.of(md, other, fresh))) {
+            String gone = indices.size() == 1 ? "d0" : "d1";
+            List<DocWriteRequest<?>> requests = new ArrayList<>();
+            for (IndexMetadata to : indices) {
+                String name = to.getIndex().getName();
+                requests.add(new IndexRequest(name).source("n", 9));
+                requests.add(new DeleteRequest(name, gone));
+                requests.add(new IndexRequest(name).id("c").create(true).source("n", 9));
+                requests.add(new UpdateRequest(name, "d2").doc("n", 9));
+                requests.add(new IndexRequest(name).id("x").source("n", 9).version(4));
+            }
+            BulkItemResponse[] items = bulk(requests, indices.toArray(IndexMetadata[]::new));
+            for (int slot = 0; slot < items.length; slot++) {
+                BulkItemResponse item = items[slot];
+                DocWriteRequest<?> request = requests.get(slot);
+                assertEquals(slot, item.getItemId());
+                assertEquals(request.index(), item.getIndex());
+                assertEquals(request.opType(), item.getOpType());
+                if (request.opType() == DocWriteRequest.OpType.DELETE) {
+                    assertEquals("fresh".equals(request.index()) ? RestStatus.NOT_FOUND : RestStatus.OK, item.status());
+                    continue;
+                }
+                if ("x".equals(request.id())) {
+                    assertEquals("refused for what it asks, full or not", RestStatus.BAD_REQUEST, item.status());
+                    continue;
+                }
+                assertEquals(RestStatus.TOO_MANY_REQUESTS, item.status());
+                assertNotNull(item.getId());
+                assertTrue(item.getFailureMessage(), item.getFailureMessage().contains("account row limit reached"));
+                assertTrue("as a full table answers a write", item.getFailure().getCause() instanceof OpenSearchRejectedExecutionException);
+            }
+        }
+        assertEquals(List.of("d2"), Arrays.stream(search(new SearchSourceBuilder(), md).getHits().getHits()).map(SearchHit::getId).toList());
+        assertEquals(DOCS - 1, total(search(new SearchSourceBuilder(), other)));
+        assertFalse("no table is made", service.holds("os_fresh"));
+    }
+
+    /** Any other refusal of a table still fails a bulk that deletes too. */
+    public void testABulkWhoseTableIsRefusedForAnythingElseFails() {
+        IndexMetadata md = grown("grown");
+        service.refusal = "{\"error\":\"schema: server returned 403: the key was refused for this call: the key may not write\",\"status\":403}";
+        List<DocWriteRequest<?>> requests = List.of(new DeleteRequest("grown", "d0"), new IndexRequest("grown").id("a").source("n", 9));
+        AssertionError e = expectThrows(AssertionError.class, () -> bulk(requests, md));
+        assertTrue(e.getMessage(), e.getMessage().contains("the key may not write"));
+        service.refusal = null;
+        assertEquals(DOCS, total(search(new SearchSourceBuilder(), md)));
     }
 
     /** SQL reads an index with no table as an empty one; a statement over it and another index says why it is not served. */

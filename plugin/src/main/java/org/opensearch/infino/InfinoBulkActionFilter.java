@@ -2203,10 +2203,7 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
             BulkItemResponse[] items = new BulkItemResponse[bulk.requests().size()];
             if (infino.size() == 1) {
                 IndexMetadata md = infino.values().iterator().next();
-                String table = tableToWrite(tables, md, bulk.requests());
-                ShardId shardId = new ShardId(md.getIndex(), 0);
-                Waiter waiter = new Waiter(shardId, md.getIndex().getName(), stage(shardId, bulk.requests(), answered), items, start, listener);
-                writes.submit(table, waiter);
+                submit(md, bulk.requests(), answered, items, writes, tables, start, listener);
                 return;
             }
             Map<String, List<Integer>> slotsByIndex = new LinkedHashMap<>();
@@ -2226,10 +2223,7 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
                 BulkItemResponse[] part = new BulkItemResponse[slots.size()];
                 ActionListener<BulkResponse> partListener = slotted(bulk, concrete, slots, items, pending, start, listener);
                 try {
-                    String table = tableToWrite(tables, md, requests);
-                    ShardId shardId = new ShardId(md.getIndex(), 0);
-                    Waiter waiter = new Waiter(shardId, md.getIndex().getName(), stage(shardId, requests, partAnswered), part, start, partListener);
-                    writes.submit(table, waiter);
+                    submit(md, requests, partAnswered, part, writes, tables, start, partListener);
                 } catch (Exception e) {
                     log.warn("[infino] bulk items for {} failed", group.getKey(), e);
                     partListener.onFailure(e);
@@ -2239,6 +2233,54 @@ public class InfinoBulkActionFilter extends InfinoActionFilter {
             log.warn("[infino] bulk failed", e);
             listener.onFailure(e);
         }
+    }
+
+    /**
+     * Stage {@code requests}, a bulk's items of index {@code md}, and hand
+     * them to its table's writer. When the account's row limit keeps the table
+     * from taking what the index maps, the deletes go on, as they free the
+     * space the writes wait for, and each write is answered 429, as the
+     * table's append answers it when the table lacks nothing.
+     */
+    private static void submit(
+        IndexMetadata md,
+        List<DocWriteRequest<?>> requests,
+        BulkItemResponse[] answered,
+        BulkItemResponse[] items,
+        InfinoWriter writes,
+        InfinoTables tables,
+        long start,
+        ActionListener<BulkResponse> listener
+    ) {
+        String table;
+        InfinoNative.InfinoException full = null;
+        try {
+            table = tableToWrite(tables, md, requests);
+        } catch (InfinoNative.InfinoException e) {
+            if (e.lacking() == null) {
+                throw e;
+            }
+            full = e;
+            table = tables.forRead(md);
+        }
+        ShardId shardId = new ShardId(md.getIndex(), 0);
+        List<Outcome> outcomes = stage(shardId, requests, answered);
+        if (full != null) {
+            outcomes = onlyDeletes(outcomes, md.getIndex().getName(), full.getMessage());
+        }
+        writes.submit(table, new Waiter(shardId, md.getIndex().getName(), outcomes, items, start, listener));
+    }
+
+    /** {@code outcomes} with each write but the deletes answered 429 for {@code reason}, the full account's. */
+    private static List<Outcome> onlyDeletes(List<Outcome> outcomes, String indexName, String reason) {
+        InfinoNative.PreparedFailure full = new InfinoNative.PreparedFailure(0, 0, reason, false, RestStatus.TOO_MANY_REQUESTS, false, false, false);
+        return outcomes.stream().map(o -> {
+            if (o.answered() != null || o.item().opType() == DocWriteRequest.OpType.DELETE) {
+                return o;
+            }
+            BulkItemResponse.Failure failure = InfinoWriter.notTaken(indexName, o.write().id(), full);
+            return new Outcome(o.slot(), o.item(), null, new BulkItemResponse(o.slot(), o.item().opType(), failure));
+        }).toList();
     }
 
     /**
