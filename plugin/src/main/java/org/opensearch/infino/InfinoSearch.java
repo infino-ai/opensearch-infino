@@ -685,7 +685,11 @@ public final class InfinoSearch {
         QueryBuilder qb = source.query();
         VectorRequest vector = null;
         Translation query;
-        if (qb instanceof InfinoKnnQueryBuilder knn) {
+        String nearestOn = qb instanceof InfinoKnnQueryBuilder knn ? knn.field() : InfinoStockKnn.is(qb) ? InfinoStockKnn.read(qb).field() : null;
+        if (nearestOn != null && InfinoNative.lackedType(table, nearestOn) != null) {
+            // No row has a vector there: the table waits for its column (InfinoNative#readWithout).
+            query = new Translation(table, InfinoQueryTranslator.NONE, null);
+        } else if (qb instanceof InfinoKnnQueryBuilder knn) {
             searched(cols, knn.field(), true, InfinoKnnQueryBuilder.NAME);
             vector = VectorRequest.of(false, null, null, knn.field(), knn.vector(), knn.k());
             query = new Translation(table, InfinoQueryTranslator.ALL, null);
@@ -1055,10 +1059,16 @@ public final class InfinoSearch {
                 continue;
             }
             Column c = columnFor(cols, fs.getFieldName());
+            String lacked = c == null ? InfinoNative.lackedType(table, fs.getFieldName()) : null;
+            if (lacked != null) {
+                // Mapped, and no row has a value: the table waits for its column (InfinoNative#readWithout).
+                out.add(unmappedSort(fs, lackedSortType(lacked), "sort" + out.size(), nowMillis));
+                continue;
+            }
             // A field the index maps but the table keeps no column of has values
             // stock sorts by: it is not unmapped, and is refused below.
             if (c == null && fs.unmappedType() != null && (table == null || !InfinoNative.maps(table, fs.getFieldName()))) {
-                out.add(unmappedSort(fs, "sort" + out.size(), nowMillis));
+                out.add(unmappedSort(fs, fs.unmappedType(), "sort" + out.size(), nowMillis));
                 continue;
             }
             if (c == null) {
@@ -1110,9 +1120,26 @@ public final class InfinoSearch {
     }
 
     /**
-     * A sort on a field the index does not map, under the sort's
-     * {@code unmapped_type}, as stock reads it: a field of that type that no
-     * row has a value in. Every row sorts as missing ({@code _last},
+     * The type a sort on a mapped field of type {@code lacked}, whose column
+     * the table waits for, is read as by {@link #unmappedSort}: itself, but
+     * for the types stock makes no unmapped field of, each of which sorts as
+     * the type its column holds.
+     */
+    private static String lackedSortType(String lacked) {
+        return switch (lacked) {
+            case "scaled_float" -> "double";
+            case "unsigned_long" -> "long";
+            case "token_count" -> "integer";
+            case "constant_keyword" -> "keyword";
+            default -> lacked;
+        };
+    }
+
+    /**
+     * A sort on a field of {@code type} that no row has a value in: one the
+     * index does not map, under the sort's {@code unmapped_type}, as stock
+     * reads it, or one the table is read without
+     * ({@link InfinoNative#lackedType}). Every row sorts as missing ({@code _last},
      * {@code _first} or the {@code missing} value) and carries the type's
      * stand-in, as a row missing a mapped field's value does: a boolean,
      * integer, short or byte field's as a 32-bit int, a long or date
@@ -1124,8 +1151,7 @@ public final class InfinoSearch {
      * and any other type are refused as not served. {@code name} is what
      * the sort value is selected under.
      */
-    static SortSpec unmappedSort(FieldSortBuilder fs, String name, long nowMillis) {
-        String type = fs.unmappedType();
+    private static SortSpec unmappedSort(FieldSortBuilder fs, String type, String name, long nowMillis) {
         boolean desc = fs.order() == SortOrder.DESC;
         SortSpec spec = switch (type) {
             case "boolean", "integer", "short", "byte" -> new SortSpec("CAST(NULL AS BIGINT)", name, SqlType.INT, desc).asInt(true);
@@ -1975,7 +2001,7 @@ public final class InfinoSearch {
                 indexed.getOrDefault(id, Map.of()),
                 plan.access(),
                 nested,
-                path -> InfinoNative.maps(plan.table(), path)
+                path -> InfinoNative.mapsInSource(plan.table(), path)
             );
             if (tokenCounts != null) {
                 tokenCounts.add(h, id, src);
@@ -3340,7 +3366,7 @@ public final class InfinoSearch {
                             h.sourceRef(shown);
                         }
                     }
-                    fillRequested(h, src, stored, ranges, docValueFields, fetchFields, cols, ignoredFields, copies, row, access, nested, path -> InfinoNative.maps(table, path));
+                    fillRequested(h, src, stored, ranges, docValueFields, fetchFields, cols, ignoredFields, copies, row, access, nested, path -> InfinoNative.mapsInSource(table, path));
                     if (tokenCounts != null) {
                         tokenCounts.add(h, id.toString(), src);
                     }

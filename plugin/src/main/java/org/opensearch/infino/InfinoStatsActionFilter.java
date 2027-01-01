@@ -155,7 +155,7 @@ public class InfinoStatsActionFilter implements ActionFilter {
     /** The bytes of the table holding a shard's rows; null when the connection is hosted or the table cannot answer, logged, so the shard's own store stands. */
     private Long bytes(IndexMetadata md, int shard) {
         try {
-            return InfinoNative.storageBytes(tables.ensure(md, shard));
+            return InfinoNative.storageBytes(tables.forRead(md, shard));
         } catch (Exception e) {
             log.warn("[infino] the size of {} could not be read from its table", md.getIndex().getName(), e);
             return null;
@@ -165,7 +165,7 @@ public class InfinoStatsActionFilter implements ActionFilter {
     /** The table's row count; null, with the reason logged, when the table cannot answer, so the shards' own count stands. */
     private Long rows(IndexMetadata md) {
         try {
-            String table = tables.ensure(md);
+            String table = tables.forRead(md);
             return InfinoSearch.count(table, new Translation(table, InfinoQueryTranslator.ALL, null));
         } catch (Exception e) {
             log.warn("[infino] the document count of {} could not be read from its table", md.getIndex().getName(), e);

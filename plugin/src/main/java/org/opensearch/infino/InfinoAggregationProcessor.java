@@ -843,6 +843,20 @@ public class InfinoAggregationProcessor {
         List<KeptRows> kept,
         InfinoRowMemory memory
     ) {
+        List<Integer> read = InfinoNative.present(IntStream.range(0, shardPlans.size()).boxed().toList(), i -> shardPlans.get(i).table());
+        if (read.size() < shardPlans.size()) {
+            // A table that does not exist yet has no row to add, and no statement reads it with the others.
+            return evaluateOver(
+                builders,
+                shardPlans.get(read.get(0)),
+                read.stream().map(shardPlans::get).toList(),
+                read.stream().map(shardIndices::get).toList(),
+                total,
+                rows == null || rows.size() != shardPlans.size() ? null : read.stream().map(rows::get).toList(),
+                kept == null ? null : read.stream().map(kept::get).collect(Collectors.toCollection(ArrayList::new)),
+                memory
+            );
+        }
         this.memory = memory;
         // A global bucket that holds a cardinality or percentiles comes here
         // with it (a global beside one does not): it reads every row of each

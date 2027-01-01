@@ -60,6 +60,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 import java.util.function.UnaryOperator;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -251,6 +252,26 @@ public final class InfinoNative {
      * it must not change {@link #COLUMNS} or wait for anything that does.
      */
     private static volatile Runnable columnsKept = () -> {};
+    /**
+     * What a table is left without by a declaration the account's row limit
+     * refused: the whole table ({@code absent}), or the {@code fields} of its
+     * mapping it has no column for yet. {@code kept} is what
+     * {@link #keepMapping(String, String, boolean, List)} takes it for.
+     */
+    record Lacking(boolean absent, Set<String> fields, List<?> kept) {}
+
+    /** A table read without what it lacks: the mapping its index has, as JSON and as read, and what it lacks of it. */
+    private record ReadWithout(String mappingJson, Mapping whole, Lacking lacking) {}
+
+    /**
+     * The tables read without part of their mapping, or without existing
+     * ({@link #readWithout}), until a declaration of theirs is not refused.
+     */
+    private static final Map<String, ReadWithout> READ_WITHOUT = new ConcurrentHashMap<>();
+    /** The storage the tables of {@link #emptyConn} are kept in: this process's memory. */
+    private static final String EMPTY_URI = "memory://";
+    /** See {@link #emptyConn()}; null until a table is first read without existing. */
+    private static volatile Pointer emptyConn;
     /** What each table's mapping declares, from the mapping it was last declared with. */
     private static final Map<String, Mapping> MAPPINGS = new ConcurrentHashMap<>();
     /**
@@ -641,7 +662,7 @@ public final class InfinoNative {
 
     /**
      * The bridge answered with an error object. Carries the HTTP status a
-     * hosted refusal came with (a key refused, an account at a limit), so the
+     * hosted refusal came with (a key refused), so the
      * caller is answered with the same one and the service's own message;
      * anything else is an internal error. Says too whether the bridge marked
      * the error as the hosted service not answering ({@link #unavailable}).
@@ -651,6 +672,8 @@ public final class InfinoNative {
         private final boolean unavailable;
         private final boolean overBudget;
         private final boolean fenced;
+        /** What the table is left without, when the account's row limit refused its declaration; null otherwise. */
+        private final transient Lacking lacking;
 
         InfinoException(String message) {
             this(message, RestStatus.INTERNAL_SERVER_ERROR);
@@ -669,11 +692,16 @@ public final class InfinoNative {
         }
 
         private InfinoException(String message, RestStatus status, boolean unavailable, boolean overBudget, boolean fenced) {
+            this(message, status, unavailable, overBudget, fenced, null);
+        }
+
+        private InfinoException(String message, RestStatus status, boolean unavailable, boolean overBudget, boolean fenced, Lacking lacking) {
             super(message);
             this.status = status;
             this.unavailable = unavailable;
             this.overBudget = overBudget;
             this.fenced = fenced;
+            this.lacking = lacking;
         }
 
         /**
@@ -696,6 +724,21 @@ public final class InfinoNative {
         /** A write the table refused because another node has taken over its writes ({@link InfinoFence}). */
         static InfinoException fenced(String message) {
             return new InfinoException(message, RestStatus.SERVICE_UNAVAILABLE, false, false, true);
+        }
+
+        /**
+         * A declaration the hosted service refused because the account is full
+         * ({@link InfinoNative#accountFull}). A write is answered with it, a 429
+         * as any write to a full account is; a read goes on without what the
+         * table lacks ({@link InfinoTables#forRead}).
+         */
+        static InfinoException atRowLimit(String message, Lacking lacking) {
+            return new InfinoException(message, RestStatus.TOO_MANY_REQUESTS, false, false, false, lacking);
+        }
+
+        /** What the table is left without when this is the row limit's refusal of its declaration, else null. */
+        Lacking lacking() {
+            return lacking;
         }
 
         /**
@@ -730,7 +773,7 @@ public final class InfinoNative {
          * when this is no such error: 503 when the hosted service could not
          * be reached or did not answer ({@link #unavailable}), whatever
          * status it gave, and 429 when it turned the call away for the
-         * account's request rate. A call turned away wrote nothing.
+         * account's request rate or because the account is full ({@link #accountFull}). A call turned away wrote nothing.
          */
         public RestStatus retryStatus() {
             if (unavailable) {
@@ -894,6 +937,8 @@ public final class InfinoNative {
             // A database on the hosted service is one of the node's account, so
             // each opens again, from the new target, when a table in it is next used.
             DATABASE_CONNS.clear();
+            READ_WITHOUT.clear();
+            emptyConn = null;
             conn = p;
             opened = target;
             if (switched) {
@@ -1191,6 +1236,7 @@ public final class InfinoNative {
             // Two databases may each hold a table of this name, and what is kept
             // here is kept by name: nothing read from the other database's table
             // may answer for this one.
+            READ_WITHOUT.remove(table);
             forgetColumns(table);
             SOURCES.invalidateAll();
             WRITTEN.remove(table);
@@ -1210,8 +1256,56 @@ public final class InfinoNative {
         return route == null ? NODE_DATABASE : route.database();
     }
 
-    /** The connection a call on {@code table} goes through: its database's, else the node's own. After {@link #init}. */
+    /**
+     * The connection a read of {@code table} goes through: that of its
+     * database ({@link #homeOf}), or for a table the account's row limit
+     * keeps from being created, the one an empty table stands in for it on
+     * ({@link #emptyConn}). After {@link #init}.
+     */
     private static Pointer connFor(String table) {
+        return absent(table) ? emptyConn() : homeOf(table);
+    }
+
+    /**
+     * Whether {@code table} does not exist, and the account's row limit
+     * refused to create it when this node last declared it: it has no rows,
+     * and is read as an empty table of its index's mapping.
+     */
+    static boolean absent(String table) {
+        ReadWithout without = READ_WITHOUT.get(table);
+        return without != null && without.lacking().absent();
+    }
+
+    /**
+     * The connection to this process's memory that holds an empty table for
+     * each {@link #absent} one, declared from the same mapping, so every read
+     * the plugin makes of a table answers as an empty index does. No write
+     * goes through it ({@link #homeOf}). Opened on first use and kept, as a
+     * database's is.
+     */
+    private static Pointer emptyConn() {
+        Pointer p = emptyConn;
+        if (p != null) {
+            return p;
+        }
+        synchronized (InfinoNative.class) {
+            if (emptyConn == null) {
+                InfinoLib loaded = lib();
+                p = loaded.infino_open_with(EMPTY_URI, null, null);
+                if (p == null) {
+                    throw openFailure(loaded, new Target(EMPTY_URI, null, false, EMPTY_URI));
+                }
+                emptyConn = p;
+            }
+            return emptyConn;
+        }
+    }
+
+    /**
+     * The connection every write to {@code table}, its declaration and its
+     * drop go through: its database's, else the node's own. After {@link #init}.
+     */
+    private static Pointer homeOf(String table) {
         if (!anyDatabase) {
             return conn;
         }
@@ -1230,10 +1324,52 @@ public final class InfinoNative {
      * statement runs in one database. After {@link #init}.
      */
     private static Pointer connForSql(String sql) {
-        if (!anyDatabase) {
+        if (!anyDatabase && READ_WITHOUT.isEmpty()) {
             return conn;
         }
-        return connOf(databaseOfAll(statementTables(sql)));
+        return connForAll(statementTables(sql));
+    }
+
+    /**
+     * The connection a statement over {@code tables} goes through. One that
+     * reads an {@link #absent} table reads only such tables: a caller that
+     * reads several leaves the absent ones out while another has rows to give
+     * ({@link #present}).
+     */
+    private static Pointer connForAll(Collection<String> tables) {
+        if (tables.stream().anyMatch(InfinoNative::absent)) {
+            return emptyConn();
+        }
+        return anyDatabase ? connOf(databaseOfAll(tables)) : conn;
+    }
+
+    /**
+     * {@link #connForAll}, for a caller's statement over the views of
+     * {@code tables}: one that reads an {@link #absent} table beside another
+     * is refused, as no one connection holds both.
+     */
+    private static Pointer connForViews(Collection<String> tables) {
+        List<String> missing = tables.stream().filter(InfinoNative::absent).toList();
+        if (!missing.isEmpty() && missing.size() < tables.size()) {
+            throw new InfinoException(
+                "[infino] a statement over several indices is not served while the account's row limit keeps the tables "
+                    + missing
+                    + " from being created; delete rows to free space, or read the indices apart",
+                RestStatus.TOO_MANY_REQUESTS
+            );
+        }
+        return connForAll(tables);
+    }
+
+    /**
+     * Those of {@code items} a statement over all their tables reads: the ones
+     * whose table exists, or every one when none does. An {@link #absent}
+     * table adds no row to such a statement, and is on another connection than
+     * the rest.
+     */
+    static <T> List<T> present(List<T> items, Function<T, String> tableOf) {
+        List<T> out = items.stream().filter(item -> !absent(tableOf.apply(item))).toList();
+        return out.isEmpty() ? items : out;
     }
 
     /** The names {@code sql} reads relations by, as the bridge parses it (see {@link InfinoLib#infino_sql_tables}). */
@@ -1879,21 +2015,38 @@ public final class InfinoNative {
      * it for another engine analyzer, came from a release that did not read
      * its analyzer: the bridge names it as {@code kept}, and it is queried as
      * that release queried it, not as one of {@link #patternFields}.
+     *
+     * <p>A table the account's row limit keeps from being created, or from
+     * gaining the columns it lacks, is refused with what it is left without
+     * ({@link InfinoException#lacking}).
      */
     public static void ensureTable(String name, String mappingJson, boolean defaultBm25, boolean attached) {
         init();
-        forgetColumns(name);
-        InfinoRequestCache.changed(name);
+        // A table already read without what the limit refuses it: refused again, nothing of it has changed.
+        ReadWithout without = READ_WITHOUT.get(name);
+        boolean again = without != null && without.mappingJson().equals(mappingJson);
+        if (!again) {
+            forgetColumns(name);
+            InfinoRequestCache.changed(name);
+        }
         Map<String, Object> declared;
+        InfinoException limit = null;
         try {
             declared = object(
-                takeOrThrow(
-                    attached ? lib.infino_attach_table(connFor(name), name, mappingJson) : lib.infino_ensure_table(connFor(name), name, mappingJson)
-                )
+                takeOrThrow(attached ? lib.infino_attach_table(homeOf(name), name, mappingJson) : lib.infino_ensure_table(homeOf(name), name, mappingJson))
             );
+            limit = atRowLimit(declared);
+            if (limit == null) {
+                READ_WITHOUT.remove(name);
+            }
         } finally {
-            InfinoRequestCache.changed(name);
-            wrote(name);
+            if (limit == null) {
+                InfinoRequestCache.changed(name);
+                wrote(name);
+            }
+        }
+        if (limit != null) {
+            throw limit;
         }
         if (declared.get("refused") instanceof String why) {
             throw new IllegalArgumentException(why);
@@ -1907,6 +2060,114 @@ public final class InfinoNative {
             );
         }
         keepMapping(name, mappingJson, defaultBm25, kept);
+    }
+
+    /** The row limit's refusal in the bridge's answer to a declaration, or null when it says none. */
+    private static InfinoException atRowLimit(Map<String, Object> declared) {
+        if (!(declared.get("limit") instanceof String why)) {
+            return null;
+        }
+        Set<String> fields = new HashSet<>();
+        if (declared.get("lacks") instanceof List<?> lacks) {
+            lacks.forEach(field -> fields.add(String.valueOf(field)));
+        }
+        List<?> kept = declared.get("kept") instanceof List<?> listed ? listed : List.of();
+        return InfinoException.atRowLimit(why, new Lacking(Boolean.TRUE.equals(declared.get("absent")), Set.copyOf(fields), kept));
+    }
+
+    /**
+     * Have reads of table {@code name} go on without what the account's row
+     * limit just refused it, {@code lacking}: a table that does not exist is
+     * read as an empty one of the mapping {@code mappingJson}
+     * ({@link #emptyConn}), and a field the table has no column for as an
+     * unmapped one, which no row has a value of. Neither hides a row: the
+     * service was asked, and no document that holds the field, or is in the
+     * table, was taken. Until a declaration of the table is not refused.
+     */
+    static void readWithout(String name, String mappingJson, boolean defaultBm25, Lacking lacking) {
+        ReadWithout before = READ_WITHOUT.get(name);
+        if (before != null && before.mappingJson().equals(mappingJson) && before.lacking().equals(lacking)) {
+            return;
+        }
+        if (lacking.absent()) {
+            Pointer empty = emptyConn();
+            String declared = take(lib.infino_ensure_table(empty, name, mappingJson));
+            if (declared == null || declared.startsWith("{\"error\"")) {
+                // The empty table of an earlier index of this name, under another mapping.
+                lib.infino_drop(empty, name);
+                takeOrThrow(lib.infino_ensure_table(empty, name, mappingJson));
+            }
+        }
+        READ_WITHOUT.put(name, new ReadWithout(mappingJson, Mapping.of(mappingJson, defaultBm25), lacking));
+        keepMapping(name, lacking.absent() ? mappingJson : withoutFields(mappingJson, lacking.fields()), defaultBm25, lacking.kept());
+        InfinoRequestCache.changed(name);
+        log.warn(
+            "[infino] the account's row limit keeps table {} from {}; searches answer without until rows are deleted",
+            name,
+            lacking.absent() ? "being created" : "gaining columns for " + lacking.fields()
+        );
+    }
+
+    /** The mapping {@code mappingJson} without {@code fields}, by path, and without the aliases of any of them. */
+    @SuppressWarnings("unchecked")
+    static String withoutFields(String mappingJson, Set<String> fields) {
+        Map<String, Object> mapping = object(mappingJson);
+        if (mapping.get(PROPERTIES) instanceof Map<?, ?> properties) {
+            removeFields((Map<String, Object>) properties, "", fields);
+        }
+        try (XContentBuilder b = XContentFactory.jsonBuilder()) {
+            b.map(mapping);
+            return BytesReference.bytes(b).utf8ToString();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void removeFields(Map<String, Object> properties, String prefix, Set<String> fields) {
+        properties.entrySet().removeIf(entry -> {
+            String path = prefix + entry.getKey();
+            if (!(entry.getValue() instanceof Map<?, ?> field)) {
+                return false;
+            }
+            if (field.get(PROPERTIES) instanceof Map<?, ?> inner) {
+                removeFields((Map<String, Object>) inner, path + ".", fields);
+                return false;
+            }
+            return fields.contains(path) || ALIAS_TYPE.equals(field.get(TYPE)) && fields.contains(String.valueOf(field.get(ALIAS_PATH)));
+        });
+    }
+
+    /**
+     * The mapped type of {@code field} when {@code table} is read without its
+     * column ({@link #readWithout}), directly, through a field alias, or as a
+     * keyword multi-field of such a field; null when the table is not.
+     */
+    static String lackedType(String table, String field) {
+        ReadWithout without = table == null || field == null ? null : READ_WITHOUT.get(table);
+        if (without == null || maps(table, field) || !without.whole().paths().contains(field)) {
+            return null;
+        }
+        if (without.whole().keywordFields().containsKey(field)) {
+            return KEYWORD_TYPE;
+        }
+        return without.whole().types().get(without.whole().aliases().getOrDefault(field, field));
+    }
+
+    /**
+     * The whole mapping of {@code table}'s index, the fields the table is read
+     * without ({@link #readWithout}) included; null when none is kept. For what
+     * is read from a document's source, which may hold any of them.
+     */
+    private static Mapping wholeMapping(String table) {
+        ReadWithout without = READ_WITHOUT.get(table);
+        return without == null ? MAPPINGS.get(table) : without.whole();
+    }
+
+    /** Whether {@code table}'s index maps {@code field}, whether or not the table has its column ({@link #wholeMapping}). */
+    static boolean mapsInSource(String table, String field) {
+        Mapping mapping = wholeMapping(table);
+        return mapping == null || mapping.paths().contains(field);
     }
 
     /** {@link #keepMapping(String, String, boolean, List)}, with every field indexed as the mapping lists it. */
@@ -2427,7 +2688,7 @@ public final class InfinoNative {
      * path; empty for a table no mapping has declared yet.
      */
     static Map<String, InfinoSourceRule> sourceRules(String table) {
-        Mapping mapping = MAPPINGS.get(table);
+        Mapping mapping = wholeMapping(table);
         return mapping == null ? Map.of() : mapping.sourceRules();
     }
 
@@ -2720,7 +2981,7 @@ public final class InfinoNative {
         InfinoRequestCache.changed(name);
         boolean gone = false;
         try {
-            int dropped = lib.infino_drop(connFor(name), name);
+            int dropped = lib.infino_drop(homeOf(name), name);
             gone = dropped == 0;
             return dropped;
         } finally {
@@ -2733,6 +2994,11 @@ public final class InfinoNative {
                 // once it is gone (dropped, or not found), as the bridge forgets it: a table
                 // the drop failed on still exists, and is still written and read.
                 InfinoRequestCache.dropped(name);
+                if (absent(name)) {
+                    // The empty table read in its place, needed for as long as it is read so.
+                    lib.infino_drop(emptyConn(), name);
+                }
+                READ_WITHOUT.remove(name);
                 forgetMapping(name);
                 InfinoAggregationProcessor.forgetTable(name);
                 // Its count is left behind for a lookup still reading it (DROPPED_FORGOTTEN).
@@ -2801,7 +3067,7 @@ public final class InfinoNative {
         boolean edges = InfinoPlugin.INFINO_EDGES.get(indexSettings);
         InfinoRequestCache.changed(name);
         try {
-            return edges ? lib.infino_optimize_edges(connFor(name), name) : lib.infino_optimize(connFor(name), name);
+            return edges ? lib.infino_optimize_edges(homeOf(name), name) : lib.infino_optimize(homeOf(name), name);
         } finally {
             InfinoRequestCache.changed(name);
         }
@@ -2824,7 +3090,7 @@ public final class InfinoNative {
      */
     public static void takeOver(String table, String scope, long epoch) {
         init();
-        takeOrThrow(lib.infino_take_over(connFor(table), table, scope, epoch));
+        takeOrThrow(lib.infino_take_over(homeOf(table), table, scope, epoch));
     }
 
     /**
@@ -2839,7 +3105,7 @@ public final class InfinoNative {
      */
     public static void checkWriter(String table) {
         init();
-        takeOrThrow(lib.infino_check_writer(connFor(table), table));
+        takeOrThrow(lib.infino_check_writer(homeOf(table), table));
     }
 
     // ---- documents ----
@@ -2880,7 +3146,7 @@ public final class InfinoNative {
     private static String checkDoc(String name, String source, List<String> ignored, boolean fits) {
         init();
         String paths = ignored.isEmpty() ? null : InfinoIgnored.join(ignored);
-        Pointer p = fits ? lib.infino_check_doc_fits(connFor(name), name, source, paths) : lib.infino_check_doc(connFor(name), name, source, paths);
+        Pointer p = fits ? lib.infino_check_doc_fits(homeOf(name), name, source, paths) : lib.infino_check_doc(homeOf(name), name, source, paths);
         if (p == null) {
             throw new InfinoException("the bridge failed while checking the document", RestStatus.SERVICE_UNAVAILABLE);
         }
@@ -2961,7 +3227,7 @@ public final class InfinoNative {
      * is null for a refusal of the document; else the write did not reach
      * the document because the hosted service ended it, and the client sends
      * it again: 429 when the service turned a call away for the account's
-     * request rate, so the document was not written, and 503 when it did not
+     * request rate or because the account is full ({@link #accountFull}), so the document was not written, and 503 when it did not
      * answer a call, which may have written it. {@code staleSchema} marks a
      * 503 for a document the hosted service refused for a column its batch
      * was typed without: the service did not write it either, and a later
@@ -2992,6 +3258,25 @@ public final class InfinoNative {
         public PreparedFailure(int batch, int index, String reason, boolean permanent, RestStatus status, boolean staleSchema, boolean overBudget, boolean neverFits) {
             this(batch, index, reason, permanent, status, staleSchema, overBudget, neverFits, false);
         }
+
+        /** Whether the hosted service refused the write because the account is full ({@link InfinoNative#accountFull}). */
+        boolean accountFull() {
+            return InfinoNative.accountFull(reason);
+        }
+    }
+
+    /**
+     * What the bridge says of a call the hosted service refused because the
+     * account holds as many rows or vectors as it may (the bridge's
+     * {@code ACCOUNT_FULL}), ahead of the service's own reason, under status
+     * 429. The call wrote nothing, a smaller one is refused the same way, and
+     * the same call passes once space is freed; no delete is refused for it.
+     */
+    static final String ACCOUNT_FULL = "the account is at its storage limit and takes no more until space is freed";
+
+    /** Whether the bridge's {@code message} says the account is full ({@link #ACCOUNT_FULL}). */
+    static boolean accountFull(String message) {
+        return message != null && message.contains(ACCOUNT_FULL);
     }
 
     /**
@@ -3036,7 +3321,7 @@ public final class InfinoNative {
     public static Pointer prepare(String name, List<String> osids, List<String> sources, List<List<String>> ignored) {
         init();
         Packed p = Packed.of(osids, sources, ignored);
-        return prepared(name, lib.infino_prepare_batch(connFor(name), name, p.buf(), p.buf().length, p.idEnds(), p.srcEnds(), p.igEnds(), osids.size()));
+        return prepared(name, lib.infino_prepare_batch(homeOf(name), name, p.buf(), p.buf().length, p.idEnds(), p.srcEnds(), p.igEnds(), osids.size()));
     }
 
     /** The prepared handle, or the reason there is none thrown. */
@@ -3083,7 +3368,7 @@ public final class InfinoNative {
         init();
         Packed p = Packed.of(osids, sources, routings, ignored);
         return prepared(name, lib.infino_prepare_batch_meta(
-            connFor(name),
+            homeOf(name),
             name,
             p.buf(),
             p.buf().length,
@@ -3147,7 +3432,7 @@ public final class InfinoNative {
         Map<String, Object> out;
         try {
             out = object(
-                takeOrThrow(lib.infino_append_prepared(connFor(name), name, prepared.toArray(new Pointer[0]), prepared.size(), ids, ids.length, seqs, seqCount, versions, versions == null ? 0 : versions.length))
+                takeOrThrow(lib.infino_append_prepared(homeOf(name), name, prepared.toArray(new Pointer[0]), prepared.size(), ids, ids.length, seqs, seqCount, versions, versions == null ? 0 : versions.length))
             );
         } finally {
             InfinoRequestCache.changed(name);
@@ -3210,7 +3495,7 @@ public final class InfinoNative {
         InfinoRequestCache.changed(name);
         Map<String, Object> out;
         try {
-            out = object(takeOrThrow(lib.infino_index_batch_buf(connFor(name), name, p.buf(), p.buf().length, p.idEnds(), p.srcEnds(), n)));
+            out = object(takeOrThrow(lib.infino_index_batch_buf(homeOf(name), name, p.buf(), p.buf().length, p.idEnds(), p.srcEnds(), n)));
         } finally {
             InfinoRequestCache.changed(name);
             forgetColumns(name); // and the paths it added, once they are there
@@ -3274,7 +3559,7 @@ public final class InfinoNative {
         init();
         InfinoRequestCache.changed(name);
         try {
-            return lib.infino_delete_osids(connFor(name), name, osids, n);
+            return lib.infino_delete_osids(homeOf(name), name, osids, n);
         } finally {
             InfinoRequestCache.changed(name);
             wrote(name);
@@ -3356,7 +3641,7 @@ public final class InfinoNative {
     /** {@link #holdLatestOf} for the reads of {@code table}: through the connection of its database. */
     public static void holdLatest(String table) {
         init();
-        lib.infino_hold_latest(connFor(table));
+        lib.infino_hold_latest(homeOf(table));
     }
 
     /** Let go of a hold {@link #holdLatestOf} took for {@code database}. */
@@ -3368,7 +3653,7 @@ public final class InfinoNative {
     /** Let go of a hold {@link #holdLatest(String)} took for {@code table}. */
     public static void releaseLatest(String table) {
         init();
-        lib.infino_release_latest(connFor(table));
+        lib.infino_release_latest(homeOf(table));
     }
 
     /**
@@ -3702,7 +3987,7 @@ public final class InfinoNative {
      */
     static String sqlRead(String sql, String views, Collection<String> tables) {
         init();
-        Pointer through = anyDatabase ? connOf(databaseOfAll(tables)) : conn;
+        Pointer through = connForViews(tables);
         return takeOrThrow(lib.infino_sql_read(through, sql, views));
     }
 
@@ -3716,7 +4001,7 @@ public final class InfinoNative {
     static Map<String, Object> sqlRewrite(String sql, String views, Collection<String> tables) {
         init();
         // Rewritten against the catalog of the database the views' tables live in, as a read of it runs.
-        Pointer through = anyDatabase ? connOf(databaseOfAll(tables)) : conn;
+        Pointer through = connForViews(tables);
         return object(takeOrThrow(lib.infino_sql_rewrite(through, sql, views)));
     }
 

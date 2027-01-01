@@ -1034,6 +1034,75 @@ public class InfinoWriterTests extends OpenSearchTestCase {
     }
 
     /**
+     * A 429 to the indices of index state management carries no rejected
+     * execution, which it would send again for ever; any other index's does.
+     */
+    public void testIndexStateManagementIsNotToldToSendAgainForEver() {
+        InfinoNative.PreparedFailure full = new InfinoNative.PreparedFailure(
+            0,
+            0,
+            InfinoNative.ACCOUNT_FULL,
+            false,
+            RestStatus.TOO_MANY_REQUESTS,
+            false,
+            false,
+            false
+        );
+        for (String index : List.of(".opendistro-job-scheduler-lock", ".opendistro-ism-config", "logs")) {
+            BulkItemResponse.Failure failure = InfinoWriter.notTaken(index, "a", full);
+            assertEquals(RestStatus.TOO_MANY_REQUESTS, failure.getStatus());
+            assertEquals(RestStatus.TOO_MANY_REQUESTS, ExceptionsHelper.status(failure.getCause()));
+            assertTrue(failure.getMessage(), failure.getMessage().contains(InfinoNative.ACCOUNT_FULL));
+            assertEquals(index, "logs".equals(index), failure.getCause() instanceof OpenSearchRejectedExecutionException);
+        }
+    }
+
+    /**
+     * A bulk to a full hosted account: each document is answered 429, which a
+     * client sends again, with the service's reason and no word of a request
+     * rate, and the bulk's delete is sent all the same, since the service
+     * takes it and it frees space.
+     */
+    public void testABulkToAFullAccountIs429AndItsDeleteIsSent() {
+        String reason = InfinoNative.ACCOUNT_FULL + ": backend: append: server returned 403: account row limit reached: 10 of 10 rows stored";
+        AtomicInteger deletes = new AtomicInteger();
+        InfinoNative.useLib((InfinoLib) Proxy.newProxyInstance(InfinoLib.class.getClassLoader(), new Class<?>[] { InfinoLib.class }, (proxy, method, args) -> switch (method.getName()) {
+            case "infino_open_with", "infino_prepare_batch" -> new Memory(1);
+            case "infino_prepared_failed" -> nativeString("[]");
+            case "infino_sql", "infino_sql_latest" -> nativeString("[{\"osid\":\"old\"}]"); // the deleted id holds a row
+            case "infino_stored" -> nativeString(OLD_STORED);
+            case "infino_append_prepared" -> nativeString(
+                "{\"ok\":0,\"failed\":[{\"b\":0,\"i\":0,\"reason\":\"" + reason + "\",\"permanent\":false,\"status\":429}]}"
+            );
+            case "infino_delete_osids" -> {
+                deletes.incrementAndGet();
+                yield 0;
+            }
+            default -> null; // the latest hold and its release, and the frees
+        }));
+        try {
+            InfinoWriter writer = new InfinoWriter(() -> Runnable::run, 100, Long.MAX_VALUE);
+            List<InfinoWriter.Outcome> outcomes = List.of(
+                generated(0, "g1"),
+                new InfinoWriter.Outcome(1, new DeleteRequest("i", "old"), new InfinoWriter.Write("old", null, true), null)
+            );
+            AtomicReference<BulkResponse> answered = new AtomicReference<>();
+            AtomicReference<Exception> failed = new AtomicReference<>();
+            writer.submit("t", new InfinoWriter.Waiter(SHARD, "i", outcomes, new BulkItemResponse[2], System.nanoTime(), ActionListener.wrap(answered::set, failed::set)));
+            assertNull(String.valueOf(failed.get()), failed.get());
+            BulkItemResponse[] items = answered.get().getItems();
+            assertEquals(RestStatus.TOO_MANY_REQUESTS, items[0].status());
+            assertTrue(items[0].getFailure().getCause() instanceof OpenSearchRejectedExecutionException);
+            assertTrue(items[0].getFailureMessage(), items[0].getFailureMessage().contains("account row limit reached"));
+            assertFalse(items[0].getFailureMessage(), items[0].getFailureMessage().contains("request rate"));
+            assertEquals("the delete is sent", 1, deletes.get());
+            assertEquals(RestStatus.OK, items[1].status());
+        } finally {
+            InfinoNative.useLib(null);
+        }
+    }
+
+    /**
      * On the hosted service, a proxy-mode append and its deletes record the
      * ids they wrote for the read window, before the bulk is answered: a get
      * of one of them waits out the window, and a get of any other id of the

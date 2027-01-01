@@ -138,6 +138,8 @@ public final class InfinoWriter {
     private static final int DELETED_VERSIONS_SWEEP_AT = 10_000;
     /** Primary term reported for every write; the table has no primary to fail over. */
     private static final long PRIMARY_TERM = InfinoDocumentVersion.PRIMARY_TERM;
+    /** The indices index state management keeps its locks, and its policies and progress, in. */
+    private static final Set<String> ISM_INDICES = Set.of(".opendistro-job-scheduler-lock", ".opendistro-ism-config");
     /** Appends to one table that may run at once; 0 or less means {@link #defaultAppends}. */
     private static final int MAX_CONCURRENT_APPENDS = Integer.getInteger("infino.batch.concurrency", 0);
     /** A table's next sequence number before its first flush on this node has read the highest the table holds. */
@@ -1983,7 +1985,8 @@ public final class InfinoWriter {
      * one write hold ({@link InfinoNative.PreparedFailure#neverFits}), as no
      * try of it passes until the setting is raised; a document the hosted service turned away for the account's
      * request rate, or the engine had no room for in the node's memory
-     * budget, is a 429, as a stock shard answers a write it has no room for,
+     * budget, or refused because the account is full
+     * ({@link InfinoNative#accountFull}), is a 429, as a stock shard answers a write it has no room for,
      * which a client sends again. Nothing of it was written, so the write
      * sent again is stored once. A document whose call the service did not
      * answer is a 503, which a client sends again too, and so is one the
@@ -2002,8 +2005,16 @@ public final class InfinoWriter {
             // Refused for what it carries, or too large for the node's memory budget however long it waits: a 400.
             return new BulkItemResponse.Failure(index, id, refused(f.reason()), RestStatus.BAD_REQUEST);
         }
+        if (f.status() == RestStatus.TOO_MANY_REQUESTS && ISM_INDICES.contains(index)) {
+            // Index state management sends a write answered with a rejected execution again
+            // for ever, without a pause once its few retries are used up. It gives up at
+            // once on any other 429, and comes back at the job's next run.
+            return new BulkItemResponse.Failure(index, id, new InfinoNative.InfinoException("[infino] " + f.reason(), f.status()), f.status());
+        }
         Exception cause = f.overBudget()
             ? new OpenSearchRejectedExecutionException("[infino] the node's memory budget (infino.connection.memory_budget) had no room for the write; send it again: " + f.reason())
+            : f.accountFull()
+            ? new OpenSearchRejectedExecutionException("[infino] " + f.reason())
             : f.status() == RestStatus.TOO_MANY_REQUESTS
             ? new OpenSearchRejectedExecutionException("[infino] the hosted service limited the account's request rate; send the write again: " + f.reason())
             : new InfinoNative.InfinoException("[infino] " + f.reason(), f.status(), f.status() == RestStatus.SERVICE_UNAVAILABLE);
@@ -2020,11 +2031,14 @@ public final class InfinoWriter {
      * ({@link InfinoNative.PreparedFailure#overBudget}), and one whose row
      * landed but whose id's old rows could not be deleted a 503
      * ({@link InfinoNative.PreparedFailure#landed}), but none of them ended
-     * the append: the rest of it went on.
+     * the append: the rest of it went on. A full account
+     * ({@link InfinoNative.PreparedFailure#accountFull}) ends the append but
+     * not what follows it: the service still takes the batch's deletes, which
+     * free the space the writes wait for.
      */
     static RestStatus endedBy(Map<String, InfinoNative.PreparedFailure> notTaken) {
         for (InfinoNative.PreparedFailure f : notTaken.values()) {
-            if (f.status() != null && !f.staleSchema() && !f.overBudget() && !f.landed()) {
+            if (f.status() != null && !f.staleSchema() && !f.overBudget() && !f.landed() && !f.accountFull()) {
                 return f.status();
             }
         }

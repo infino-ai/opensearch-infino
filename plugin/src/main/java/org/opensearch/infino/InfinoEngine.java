@@ -20,6 +20,7 @@ import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.routing.RecoverySource;
 import org.opensearch.cluster.routing.ShardRouting;
 import org.opensearch.common.Randomness;
+import org.opensearch.common.lucene.Lucene;
 import org.opensearch.common.lucene.index.OpenSearchDirectoryReader;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.core.action.ActionListener;
@@ -46,6 +47,7 @@ import org.opensearch.index.seqno.RetentionLeases;
 import org.opensearch.index.seqno.SequenceNumbers;
 import org.opensearch.index.shard.RefreshListeners;
 import org.opensearch.index.shard.ShardPath;
+import org.opensearch.index.store.Store;
 import org.opensearch.index.translog.Translog;
 import org.opensearch.threadpool.Scheduler;
 import org.opensearch.threadpool.ThreadPool;
@@ -118,6 +120,10 @@ import java.util.function.Predicate;
  * table's hold on the shard's history stays below it (see
  * {@link #commitBeforeSync} and {@link #holdHistoryThrough}). After a
  * rate limit, commits make no call until a backoff ends ({@link RateLimit}).
+ * A hosted account that is full is met the same way, but it stays full until
+ * someone frees space: new writes are refused meanwhile
+ * ({@link #accountFull}), and the ones that wait are tried again whether or
+ * not anything asks for a commit ({@link #retryAfterPause}).
  * Writes wait rather than pile up past a bound while commits fail.
  *
  * <p>A search sees what the skeleton's reader sees, as on a stock index: a
@@ -814,7 +820,8 @@ public class InfinoEngine extends InternalEngine {
 
     /**
      * When a table's next commit may call, after the hosted service turned
-     * commits away for the account's request rate (or, in
+     * commits away for the account's request rate or because the account is
+     * full (or, in
      * {@link #budgetPause}, the memory budget had no room for a commit that
      * then took none of its writes): each
      * commit turned away in a row doubles the pause, from
@@ -1094,8 +1101,18 @@ public class InfinoEngine extends InternalEngine {
     private final AtomicBoolean unrefreshedRefreshQueued = new AtomicBoolean();
     /** Whether the engine is closing: its final flush commits what the copies hold without waiting for more. */
     private volatile boolean closing = false;
-    /** When the next commit may call the hosted service, after a rate limit. */
+    /** When the next commit may call the hosted service, after a rate limit or a refusal of a full account. */
     private final RateLimit rateLimit = new RateLimit();
+    /** Whether a commit for when {@link #rateLimit}'s pause ends is scheduled ({@link #retryAfterPause}). */
+    private final AtomicBoolean retryQueued = new AtomicBoolean();
+    /**
+     * The hosted service's refusal of this shard's last call that adds rows
+     * or columns, when it was refused because the account is full; null when
+     * it was not. While it is set a new write is refused
+     * ({@link #refusalWhileFull}) and a retry is scheduled, which clears it
+     * once the table has taken every write that waits.
+     */
+    private volatile String accountFull;
     /**
      * Commits held back, as {@link #rateLimit} does, after a commit the
      * node's memory budget had no room for took none of its writes
@@ -1222,6 +1239,11 @@ public class InfinoEngine extends InternalEngine {
         COPY_SINCE.remove(shard);
         TOOK_OVER.remove(shard);
         REBUILD_WALKED.remove(shard);
+    }
+
+    /** Whether the last commit of the shard's store, its skeleton's, holds a document. */
+    private static boolean holdsDocuments(Store store) throws IOException {
+        return Lucene.getNumDocs(store.readLastCommittedSegmentsInfo()) > 0;
     }
 
     /**
@@ -1447,7 +1469,13 @@ public class InfinoEngine extends InternalEngine {
             idLocks[i] = new Object();
         }
         try {
-            this.table = InfinoPlugin.tables().ensure(config.getIndexSettings().getIndexMetadata(), config.getShardId().id());
+            // A shard starts without what the account's row limit refuses its table: it holds no document
+            // that needs it, its first write once rows are deleted declares the table whole, and a start
+            // that failed instead would leave the shard unassigned after the space is freed.
+            this.table = InfinoPlugin.tables().forRead(config.getIndexSettings().getIndexMetadata(), config.getShardId().id());
+            if (InfinoNative.absent(table) && holdsDocuments(config.getStore())) {
+                throw new IllegalStateException("[infino] the shard holds documents, and its table " + table + " does not exist and cannot be created");
+            }
             // A primary starting from an empty store over a table that holds rows
             // has a skeleton that knows none of them: an index the registry
             // recreated, or a primary allocated empty after every copy was lost.
@@ -1700,6 +1728,30 @@ public class InfinoEngine extends InternalEngine {
             h = h * GENERATION_MULTIPLIER + indexUuid.charAt(i);
         }
         return h;
+    }
+
+    /**
+     * Whether the skeleton reader of version {@code readerVersion} holds a
+     * write {@code table} does not yet: one a refresh published while commits
+     * did not take it. True for a reader too old to be remembered.
+     */
+    static boolean aheadOfTable(String table, long readerVersion) {
+        InfinoEngine engine = BY_TABLE.get(table);
+        if (engine == null) {
+            return false;
+        }
+        Long covered;
+        synchronized (engine.coveredByReader) {
+            covered = engine.coveredByReader.get(readerVersion);
+        }
+        synchronized (engine.batchLock) {
+            for (Batch b : new Batch[] { engine.batch, engine.committing }) {
+                if (b != null && !b.isEmpty() && (covered == null || b.ungated > 0 || b.lowestGated <= covered)) {
+                    return true;
+                }
+            }
+            return false;
+        }
     }
 
     /** The cut for a reader covering {@code covered}: none while no operation past it has been applied. */
@@ -2393,6 +2445,22 @@ public class InfinoEngine extends InternalEngine {
     }
 
     /**
+     * The refusal of a new write while the hosted account is full
+     * ({@link #accountFull}), else null: the table would not take it until
+     * someone frees space, so it is not acknowledged into that wait. A 429,
+     * as stock answers a write to a disk past its flood stage, which a client
+     * sends again. A delete is not refused, as the service takes it and it
+     * frees space; nor is a replay, which restores writes the shard
+     * acknowledged. The caller returns it as {@link #refusalWhileBacklogged}'s.
+     */
+    private OpenSearchRejectedExecutionException refusalWhileFull(Operation.Origin origin) {
+        String full = accountFull;
+        return full == null || origin.isRecovery()
+            ? null
+            : new OpenSearchRejectedExecutionException("[infino] table " + table + " takes no new write: " + full);
+    }
+
+    /**
      * How many writes and source bytes wait for a commit, the batch being
      * committed included, when they are past the bound ({@link #pastBound});
      * null within it. The bytes kept for the read window ({@link #recent})
@@ -2438,7 +2506,10 @@ public class InfinoEngine extends InternalEngine {
         }
         boolean toTable = writesRow(index.origin(), replaysToTable(), kind);
         if (toTable) {
-            OpenSearchRejectedExecutionException refused = refusalWhileBacklogged(index.origin());
+            OpenSearchRejectedExecutionException refused = refusalWhileFull(index.origin());
+            if (refused == null) {
+                refused = refusalWhileBacklogged(index.origin());
+            }
             if (refused != null) {
                 return new IndexResult(refused, index.version());
             }
@@ -2496,6 +2567,11 @@ public class InfinoEngine extends InternalEngine {
                     }
                 }
             } catch (InfinoNative.InfinoException e) {
+                if (InfinoNative.accountFull(e.getMessage())) {
+                    // The columns of a field mapped since were refused: the writes after this one wait out the pause too.
+                    rateLimit.after(true, System.nanoTime());
+                    noteAccountFull(e.getMessage());
+                }
                 return new IndexResult(
                     e.status() == RestStatus.INTERNAL_SERVER_ERROR ? new InfinoNative.InfinoException(e.getMessage(), RestStatus.SERVICE_UNAVAILABLE) : e,
                     index.version()
@@ -2897,7 +2973,7 @@ public class InfinoEngine extends InternalEngine {
         }
     }
 
-    /** Whether a document was turned away for the hosted service's request rate, which backs the next commits off ({@link RateLimit}). */
+    /** Whether a document was turned away for the hosted service's request rate, or a full account, which backs the next commits off ({@link RateLimit}). */
     static boolean forTheRate(InfinoNative.PreparedFailure f) {
         return f.overBudget() == false && f.status() == RestStatus.TOO_MANY_REQUESTS;
     }
@@ -3091,18 +3167,20 @@ public class InfinoEngine extends InternalEngine {
     /**
      * The status a document an append did not take was turned away with,
      * when it tells the client to send it again: 429 when the hosted service
-     * turned it away for the account's request rate or the engine had no
+     * turned it away for the account's request rate or because the account is
+     * full, or the engine had no
      * room for it in the node's memory budget, 503 when the service or a
      * gateway could not serve it (502, 503, 504). Null for a refusal of the
-     * document itself. A budget refusal is marked by the bridge
-     * ({@link InfinoNative.PreparedFailure#overBudget}); the service's
+     * document itself. The bridge marks a budget refusal
+     * ({@link InfinoNative.PreparedFailure#overBudget}) and names a full
+     * account ({@link InfinoNative.PreparedFailure#accountFull}); the service's
      * statuses are read off the reason.
      */
     static RestStatus retryStatus(InfinoNative.PreparedFailure f) {
         if (f.permanent()) {
             return null;
         }
-        if (f.overBudget()) {
+        if (f.overBudget() || f.accountFull()) {
             return RestStatus.TOO_MANY_REQUESTS;
         }
         if (f.reason() == null) {
@@ -3384,16 +3462,27 @@ public class InfinoEngine extends InternalEngine {
      */
     private Written commit(Batch b) {
         long start = System.nanoTime();
-        Written w = write(
-            table,
-            generation,
-            b,
-            this::holdLatestWhileLookingUp,
-            () -> InfinoPlugin.tables().ensure(config().getIndexSettings().getIndexMetadata(), config().getShardId().id()),
-            this::withMapped
-        );
+        Written w;
+        try {
+            w = write(
+                table,
+                generation,
+                b,
+                this::holdLatestWhileLookingUp,
+                () -> InfinoPlugin.tables().ensure(config().getIndexSettings().getIndexMetadata(), config().getShardId().id()),
+                this::withMapped
+            );
+        } catch (RuntimeException e) {
+            accountFull = null; // refused for something else: a new write meets that as its own commit does
+            throw e;
+        }
         long now = System.nanoTime();
         rateLimit.after(w.rateLimited(), now);
+        if (w.accountFull() != null) {
+            noteAccountFull(w.accountFull());
+        } else {
+            accountFull = null;
+        }
         budgetPause.after(pausesForRoom(b, w), now);
         if (!w.touched().isEmpty() && w.retry() != b && InfinoReadWindow.active()) {
             // Kept before the batch stops being the one committing, so a read never
@@ -3411,6 +3500,56 @@ public class InfinoEngine extends InternalEngine {
         }
         log.debug("[infino] engine committed {} writes and {} deletes to {} in {} ms", w.writes(), w.deletes(), table, (System.nanoTime() - start) / 1_000_000L);
         return w;
+    }
+
+    /** Refuse new writes, for {@code reason}, until a retry finds the hosted account takes rows again ({@link #accountFull}). */
+    private void noteAccountFull(String reason) {
+        if (accountFull == null) {
+            log.warn("[infino] table {} takes no new writes until the hosted account has space: {}", table, reason);
+        }
+        accountFull = reason;
+        retryAfterPause();
+    }
+
+    /**
+     * Commit once {@link #rateLimit}'s pause ends, and go on trying until the
+     * table has taken every write that waits. Nothing else may ask: a shard
+     * that is not searched stops refreshing, and while the account is full it
+     * takes no new write whose sync would commit. A try that something else
+     * held back is made again after the longest pause.
+     */
+    private void retryAfterPause() {
+        if (closeStarted || !retryQueued.compareAndSet(false, true)) {
+            return;
+        }
+        long left = rateLimit.remaining(System.nanoTime());
+        long delay = TimeUnit.NANOSECONDS.toMillis(left == 0 ? RATE_LIMIT_PAUSE_MAX_NANOS : left) + 1;
+        try {
+            config().getThreadPool().schedule(this::retryNow, TimeValue.timeValueMillis(delay), ThreadPool.Names.GENERIC);
+        } catch (OpenSearchRejectedExecutionException e) {
+            retryQueued.set(false); // the node is closing
+            log.debug("[infino] a commit to {} after a pause was not scheduled", table, e);
+        }
+    }
+
+    /** The commit {@link #retryAfterPause} schedules. */
+    private void retryNow() {
+        retryQueued.set(false);
+        if (closeStarted || isClosed.get() || failedEngine.get() != null) {
+            return;
+        }
+        try {
+            // The refusal is cleared under the lock commits run in, so it is never a later commit's.
+            synchronized (commitLock) {
+                if (commitBatch()) {
+                    accountFull = null; // nothing waits: the next write finds out whether there is space
+                    return;
+                }
+            }
+        } catch (RuntimeException e) {
+            log.debug("[infino] a commit to {} after a pause failed", table, e);
+        }
+        retryAfterPause();
     }
 
     /**
@@ -3476,12 +3615,13 @@ public class InfinoEngine extends InternalEngine {
     /**
      * What {@link #write} did: the writes to retry, the ids it wrote or
      * deleted, how many of each, whether the hosted service turned any call
-     * away for the account's request rate, and whether the node's memory
+     * away for the account's request rate or because the account is full
+     * (then with the refusal, null otherwise), and whether the node's memory
      * budget had no room for any; when the commit was turned away for now
      * or not answered, why (null otherwise); and the ids of the documents
      * put back that alone need more than the budget allows.
      */
-    record Written(Batch retry, Set<String> touched, int writes, int deletes, boolean rateLimited, boolean noRoom, String unavailable, Set<String> neverFit) {}
+    record Written(Batch retry, Set<String> touched, int writes, int deletes, boolean rateLimited, String accountFull, boolean noRoom, String unavailable, Set<String> neverFit) {}
 
     /**
      * Write {@code b} to {@code table}: its deletes, then its rows in one
@@ -3495,7 +3635,7 @@ public class InfinoEngine extends InternalEngine {
      * lookup, the delete, the prepare or the append (the bridge marks the
      * error {@link InfinoNative.InfinoException#unavailable}, whether its
      * status is 502, 503 or 504), or turned one away for the account's
-     * request rate (429), the whole batch is returned to retry rather than
+     * request rate or because the account is full (429), the whole batch is returned to retry rather than
      * the failure thrown ({@link InfinoNative.InfinoException#retryStatus}):
      * the write's sync is acknowledged and the next commit writes the batch,
      * looking each row up first since the service may have committed the
@@ -3550,12 +3690,18 @@ public class InfinoEngine extends InternalEngine {
         }
         Batch retry = new Batch();
         boolean rateLimited = false;
+        String accountFull = null;
         boolean noRoom = false;
         Set<String> neverFit = new HashSet<>();
         // Whether the lookup answered: then `replaced` says which looked-up ids hold a row.
         boolean lookedUpAnswered = lookedUp.isEmpty();
         String unavailable = null;
         try {
+            if (!ids.isEmpty() && InfinoNative.absent(table)) {
+                // Nothing says a table that did not exist when it was last asked for still does not:
+                // declared now, so the lookup below reads the table itself.
+                declare.run();
+            }
             // An id this node has no record of may be a row another node wrote:
             // a replayed operation, after a takeover, of a write that node
             // committed. The table's latest commit says, so the write replaces
@@ -3605,6 +3751,9 @@ public class InfinoEngine extends InternalEngine {
                 retry = notTaken(table, result.failed(), ids, written, replaced, withMapped);
                 for (InfinoNative.PreparedFailure f : result.failed()) {
                     rateLimited |= forTheRate(f);
+                    if (f.accountFull()) {
+                        accountFull = f.reason();
+                    }
                     noRoom |= forRoom(f);
                     if (f.neverFits()) {
                         neverFit.add(ids.get(f.index()));
@@ -3625,6 +3774,9 @@ public class InfinoEngine extends InternalEngine {
             }
             boolean turnedAway = e.retryStatus() == RestStatus.TOO_MANY_REQUESTS;
             rateLimited = turnedAway && e.overBudget() == false;
+            if (InfinoNative.accountFull(e.getMessage())) {
+                accountFull = e.getMessage();
+            }
             noRoom = turnedAway && e.overBudget();
             // The hosted service could not be reached or did not answer (a 502, 503
             // or 504, or no answer at all: the bridge marks each alike), or turned a
@@ -3654,7 +3806,7 @@ public class InfinoEngine extends InternalEngine {
         }
         Set<String> touched = new HashSet<>(ids);
         touched.addAll(deleted);
-        return new Written(retry, touched, ids.size(), deleted.size(), rateLimited, noRoom, unavailable, neverFit);
+        return new Written(retry, touched, ids.size(), deleted.size(), rateLimited, accountFull, noRoom, unavailable, neverFit);
     }
 
     /**
@@ -3764,7 +3916,7 @@ public class InfinoEngine extends InternalEngine {
         }
         if (again > 0) {
             log.warn(
-                "[infino] table {} did not take {} documents of a commit ({} turned away for now, for the account's request rate or the node's memory budget); the next commit tries again: {}",
+                "[infino] table {} did not take {} documents of a commit ({} turned away for now, for the account's request rate or limits, or the node's memory budget); the next commit tries again: {}",
                 table,
                 again,
                 limited,
@@ -4463,6 +4615,10 @@ public class InfinoEngine extends InternalEngine {
      * the call in flight at the cap can run past it by that much.
      */
     private void fillTable(long to) throws IOException {
+        if (InfinoNative.absent(table)) {
+            // The primary this copy takes over from may have created the table since this engine opened.
+            InfinoPlugin.tables().forRead(config().getIndexSettings().getIndexMetadata(), config().getShardId().id());
+        }
         long retained = getMinRetainedSeqNo();
         RetentionLease lease = tableLease();
         long from;

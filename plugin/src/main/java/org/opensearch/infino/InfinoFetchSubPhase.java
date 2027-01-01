@@ -41,7 +41,7 @@ public class InfinoFetchSubPhase implements FetchSubPhase {
             return null;
         }
         ShardId shardId = new ShardId(context.getIndexSettings().getIndex(), context.getQueryShardContext().getShardId());
-        String table = InfinoPlugin.tables().ensure(context.getIndexSettings().getIndexMetadata(), shardId.id());
+        String table = InfinoPlugin.tables().forRead(context.getIndexSettings().getIndexMetadata(), shardId.id());
         SearchSourceBuilder written = carried.source();
         long now = carried.nowMillis();
         // The query phase built every row up to the window's end; a disabled

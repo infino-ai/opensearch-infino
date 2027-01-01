@@ -35,7 +35,7 @@ final class InfinoTermsLookup {
         if (md == null) {
             throw new IllegalArgumentException("[infino] terms lookup names index [" + lookup.index() + "], which the plugin does not back");
         }
-        String table = InfinoPlugin.tables().ensureForDocument(md, lookup.id(), lookup.routing());
+        String table = InfinoPlugin.tables().documentForRead(md, lookup.id(), lookup.routing());
         String source = InfinoPlugin.inShardMode(md.getSettings()) ? InfinoEngine.currentSource(table, lookup.id()) : InfinoNative.getSourceFresh(table, lookup.id());
         if (source == null || source.isEmpty()) {
             return List.of();

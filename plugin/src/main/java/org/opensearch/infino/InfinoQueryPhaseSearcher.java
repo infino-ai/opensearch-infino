@@ -307,16 +307,25 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
      * too early would be served for that reader's life. A replica still
      * answers every search; it only does not keep the answer. A replica
      * becoming primary starts keeping them once it has written its history
-     * into the table ({@link InfinoEngine#fillsRequestCache}).
+     * into the table ({@link InfinoEngine#fillsRequestCache}). Nor is an
+     * answer kept while the reader holds writes the table does not yet
+     * ({@link InfinoEngine#aheadOfTable}): they land later with no new
+     * reader, and a count kept before would be served after.
      */
     private static boolean fillsRequestCache(SearchContext context) {
-        return context.indexShard().routingEntry().primary() && InfinoEngine.fillsRequestCache(context.indexShard().shardId());
+        ShardId shard = context.indexShard().shardId();
+        return context.indexShard().routingEntry().primary()
+            && InfinoEngine.fillsRequestCache(shard)
+            && !InfinoEngine.aheadOfTable(
+                InfinoPlugin.tables().ensure(context.indexShard().indexSettings().getIndexMetadata(), shard.id()),
+                readerVersion(context.searcher())
+            );
     }
 
     /** Whether translating the search for this shard reads the clock: its query, sorts, filters and aggregations. */
     private static boolean readsClock(SearchContext context, InfinoQueryExt carried) {
         ShardId shardId = context.indexShard().shardId();
-        String table = InfinoPlugin.tables().ensure(context.indexShard().indexSettings().getIndexMetadata(), shardId.id());
+        String table = InfinoPlugin.tables().forRead(context.indexShard().indexSettings().getIndexMetadata(), shardId.id());
         InfinoAccess access = InfinoAccess.searching(shardId.getIndexName());
         SearchSourceBuilder source = carried.source();
         long now = context.request().nowInMillis();
@@ -346,7 +355,7 @@ public class InfinoQueryPhaseSearcher implements QueryPhaseSearcher {
         }
         ShardId shardId = context.indexShard().shardId();
         Index index = shardId.getIndex();
-        String table = InfinoPlugin.tables().ensure(context.indexShard().indexSettings().getIndexMetadata(), shardId.id());
+        String table = InfinoPlugin.tables().forRead(context.indexShard().indexSettings().getIndexMetadata(), shardId.id());
         ScrollContext scroll = context.scrollContext();
         // A search that returns hits names skeleton documents; one that returns
         // none (a count, an aggregation) reads the table alone.
