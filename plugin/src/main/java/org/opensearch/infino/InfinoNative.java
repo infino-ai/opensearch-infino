@@ -2981,9 +2981,6 @@ public final class InfinoNative {
         InfinoRequestCache.changed(name);
         boolean gone = false;
         try {
-            if (absent(name)) {
-                lib.infino_drop(emptyConn(), name);
-            }
             int dropped = lib.infino_drop(homeOf(name), name);
             gone = dropped == 0;
             return dropped;
@@ -2997,6 +2994,10 @@ public final class InfinoNative {
                 // once it is gone (dropped, or not found), as the bridge forgets it: a table
                 // the drop failed on still exists, and is still written and read.
                 InfinoRequestCache.dropped(name);
+                if (absent(name)) {
+                    // The empty table read in its place, needed for as long as it is read so.
+                    lib.infino_drop(emptyConn(), name);
+                }
                 READ_WITHOUT.remove(name);
                 forgetMapping(name);
                 InfinoAggregationProcessor.forgetTable(name);

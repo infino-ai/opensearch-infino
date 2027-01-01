@@ -391,4 +391,18 @@ public class InfinoRowLimitTests extends OpenSearchTestCase {
         IndexMetadata next = index("fresh", 1, "\"level\":{\"type\":\"long\"}");
         assertEquals(0, total(search(new SearchSourceBuilder().query(QueryBuilders.termQuery("level", 4)), next)));
     }
+
+    /** A drop the service fails leaves the index read as an empty one: the table may still be there, and an index of the name made next is read. */
+    public void testATableWhoseDropFailsIsStillReadWithout() {
+        service.full = true;
+        IndexMetadata md = index("fresh", 1, BEFORE);
+        String table = tables.forRead(md);
+        service.failsDrops = true;
+        assertEquals(1, InfinoNative.dropTable(table));
+        tables.forget(table);
+        assertEquals(0, total(search(new SearchSourceBuilder().query(QueryBuilders.termQuery("level", "info")), md)));
+        service.failsDrops = false;
+        assertEquals(0, InfinoNative.dropTable(table));
+        assertFalse(InfinoNative.absent(table));
+    }
 }

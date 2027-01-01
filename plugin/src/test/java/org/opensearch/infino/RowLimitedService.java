@@ -48,6 +48,8 @@ final class RowLimitedService implements InvocationHandler {
     volatile boolean full;
     /** The error object every declaration on the account is answered with, or null for none. */
     volatile String refusal;
+    /** Whether the account fails to drop a table. */
+    volatile boolean failsDrops;
     /** How many declarations the account was asked for. */
     final AtomicInteger declarations = new AtomicInteger();
     /** The writes sent to a connection other than the account's. */
@@ -135,6 +137,11 @@ final class RowLimitedService implements InvocationHandler {
                     if (answer != null) {
                         return cString(answer);
                     }
+                }
+                break;
+            case "infino_drop":
+                if (failsDrops && args[0].equals(account)) {
+                    return 1;
                 }
                 break;
             default:
