@@ -97,6 +97,8 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
     private static final long START = 1_700_000_040_000L;
     private static final int FEW = 5;
     private static final int MANY = 200;
+    /** Keys that pass the engine's limit of connectives in pairs with a few others, each pair named on its own. */
+    private static final int KEYS = 500;
     /** Longs in order, each apart from the double nearest to it. */
     private static final List<Long> HUGE = List.of(-3_356_064_425_258_417_221L, 3_356_064_425_258_417_221L, 4_060_817_394_486_017_793L, 6_300_002_266_959_933_145L);
 
@@ -108,13 +110,14 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
         InfinoNative.ensureTable(TABLE, "{\"properties\":{\"few\":{\"type\":\"integer\"},\"many\":{\"type\":\"integer\"},\"n\":{\"type\":\"long\"},"
             + "\"tag\":{\"type\":\"keyword\"},\"several\":{\"type\":\"keyword\"},\"message\":{\"type\":\"text\"},\"at\":{\"type\":\"date\"},"
             + "\"numbers\":{\"type\":\"long\"},\"host\":{\"properties\":{\"Name\":{\"type\":\"keyword\"}}},\"same\":{\"type\":\"keyword\"},\"zero\":{\"type\":\"double\"},\"huge\":{\"type\":\"long\"},\"span\":{\"type\":\"integer_range\"},\"ips\":{\"type\":\"ip\"},\"ratio\":{\"type\":\"double\"},\"sometimes\":{\"type\":\"double\"},"
-            + "\"flag\":{\"type\":\"boolean\"},\"times\":{\"type\":\"date\"},\"sizes\":{\"type\":\"double\"},\"zeros\":{\"type\":\"double\"},\"seldom\":{\"type\":\"date\"},\"number\":{\"type\":\"double\"},\"far\":{\"type\":\"date\"}}}");
+            + "\"flag\":{\"type\":\"boolean\"},\"times\":{\"type\":\"date\"},\"sizes\":{\"type\":\"double\"},\"zeros\":{\"type\":\"double\"},\"seldom\":{\"type\":\"date\"},\"number\":{\"type\":\"double\"},\"decimal\":{\"type\":\"double\"},\"below\":{\"type\":\"long\"},\"small\":{\"type\":\"float\"},\"far\":{\"type\":\"date\"}}}");
         String[] ids = IntStream.range(0, ROWS).mapToObj(Integer::toString).toArray(String[]::new);
         String[] docs = IntStream.range(0, ROWS).mapToObj(i -> "{\"few\":" + i % FEW + ",\"many\":" + i % MANY + ",\"n\":" + i * 7 % 101
             + (i % 11 == 0 ? "" : ",\"tag\":\"t" + i % 13 + "\"") + ",\"several\":[\"s" + i % 3 + "\",\"s" + i % 7 + "\"],\"message\":\"" + (i % 17 == 0 ? "rare word" : "word")
             + "\",\"at\":" + (START + i * 60_000L) + ",\"numbers\":[" + i % 9 + "," + i % 31 + "],\"same\":\"same\""
             + ",\"host\":{\"Name\":\"h" + i % 4 + "\"},\"only list\":[\"o" + i % 2 + "\",\"o" + i % 5 + "\"],\"zero\":" + (i % 3 == 0 ? "-0.0" : i % 3 == 1 ? "0.0" : "1.5")
             + ",\"huge\":" + HUGE.get(i / 3 % HUGE.size()) + ",\"span\":{\"gte\":" + i % 20 + ",\"lte\":" + (i % 20 + i % 7) + "},\"ips\":[\"10.0.0." + i % 5 + "\",\"::" + (i % 3 + 1) + "\"],\"ratio\":" + i % 4 * 0.1 + (i % 3 == 0 ? "" : ",\"sometimes\":" + i % 40 + ",\"seldom\":" + (START + i * 60_000L))
+            + ",\"decimal\":" + (i % KEYS > 0 ? Double.toString(i % KEYS * 0.1) : i / KEYS % 2 == 0 ? "-0.0" : "0.0") + ",\"below\":" + (-1 - i % KEYS) + ",\"small\":" + i % 1500 * 0.1
             + ",\"number\":" + i % 1500 * 0.5 + ",\"far\":" + (START + i % 1500 * 1000L) + ",\"flag\":" + (i % 3 == 0) + ",\"times\":[" + (START + i % 8 * 1000L) + "," + (START + i % 5 * 1000L) + "],\"sizes\":[" + i % 6 * 0.5 + "," + i % 5 * 0.25 + "],\"zeros\":[" + (i % 2 == 0 ? "-0.0" : "0.0") + ",12]}").toArray(String[]::new);
         assertEquals(ROWS, InfinoNative.indexBatch(TABLE, ids, docs, ROWS).ok());
     }
@@ -173,6 +176,99 @@ public class InfinoAggregationUnderGroupsTests extends OpenSearchTestCase {
     /** The statements a search runs follow from its shape, not from how many buckets the data gives a level. */
     public void testTheStatementsDoNotGrowWithTheBuckets() {
         together().forEach((name, under) -> assertEquals(name, statements("few", under), statements("many", under)));
+    }
+
+    /** However many buckets are keyed by decimals, dates or negative numbers, they are read together, as each holds alone. */
+    public void testManyBucketsOfNumbersAndDates() {
+        List<Supplier<AggregationBuilder>> under = List.of(
+            () -> AggregationBuilders.histogram("n").field("n").interval(25).minDocCount(1),
+            () -> AggregationBuilders.terms("tags").field("tag").size(3)
+        );
+        // The first decimals are both zeros.
+        for (List<String> fields : List.of(List.of("flag", "decimal"), List.of("flag", "far"), List.of("below", "huge"), List.of("number"), List.of("far"), List.of("small"))) {
+            int many = fields.size() == 1 ? 3 * KEYS : KEYS;
+            List<Integer> ran = new ArrayList<>();
+            List<Boolean> joined = new ArrayList<>();
+            for (int size : List.of(FEW, many)) {
+                InfinoSqlStatements statements = new InfinoSqlStatements();
+                List<Aggregations> found = new ArrayList<>();
+                withStatements(statements, () -> found.add(search(QueryBuilders.matchAllQuery(), levels(fields, size, under))));
+                ran.add(statements.sql.size());
+                joined.add(statements.sql.stream().anyMatch(sql -> sql.contains("EXISTS")));
+                assertHoldWhatTheyHoldAlone(found.get(0), fields, QueryBuilders.boolQuery(), under);
+            }
+            // Many groups may be read once more before they are known to be too many to rank here.
+            assertTrue(fields + " " + ran, ran.get(1) <= ran.get(0) + 1);
+            // The keys of one level are a list, by which the engine skips files.
+            assertEquals(fields.toString(), List.of(false, fields.size() > 1), joined);
+        }
+        List<Supplier<AggregationBuilder>> odd = List.of(() -> AggregationBuilders.significantTerms("odd").field("tag"));
+        InfinoSqlStatements statements = new InfinoSqlStatements();
+        List<Aggregations> found = new ArrayList<>();
+        withStatements(statements, () -> found.add(search(QueryBuilders.matchAllQuery(), levels(List.of("flag", "decimal"), KEYS, odd))));
+        assertTrue(statements.sql.size() + " statements", statements.sql.size() < 20);
+        assertHoldWhatTheyHoldAlone(found.get(0), List.of("flag", "decimal"), QueryBuilders.boolQuery(), odd);
+        // A document is in the bucket of each of its values.
+        assertHoldWhatTheyHoldAlone(search(QueryBuilders.matchAllQuery(), levels(List.of("several"), KEYS, odd)), List.of("several"), QueryBuilders.boolQuery(), odd);
+    }
+
+    /** What is under hundreds of decimals under a flag, a distinct count in it, is read over two indices as over the one that holds it. */
+    public void testManyBucketsOfDecimalsOverTwoIndices() {
+        String other = TABLE + "_other";
+        InfinoNative.dropTable(other);
+        try {
+            InfinoNative.ensureTable(other, "{\"properties\":{\"n\":{\"type\":\"long\"},\"tag\":{\"type\":\"keyword\"},\"flag\":{\"type\":\"boolean\"},\"decimal\":{\"type\":\"double\"}}}");
+            assertEquals(1, InfinoNative.indexBatch(other, new String[] { "0" }, new String[] { "{\"n\":1,\"flag\":true,\"decimal\":1000.5}" }, 1).ok());
+            SearchSourceBuilder source = searching(
+                QueryBuilders.matchAllQuery(),
+                levels(List.of("flag", "decimal"), KEYS + 1, List.of(
+                    () -> AggregationBuilders.terms("tags").field("tag").size(3).subAggregation(AggregationBuilders.cardinality("distinct").field("n"))
+                ))
+            );
+            List<? extends Terms.Bucket> alone = aggregations(source).<Terms>get("level").getBuckets();
+            List<? extends Terms.Bucket> both = search(List.of(TABLE, other), source).<Terms>get("level").getBuckets();
+            assertEquals(List.of(2, 2), List.of(alone.size(), both.size()));
+            for (int i = 0; i < both.size(); i++) {
+                List<String> expected = figures(alone.get(i));
+                assertEquals(KEYS, expected.size());
+                // The one document of the other index comes last under its flag.
+                assertEquals(expected, figures(both.get(i)).subList(0, KEYS));
+            }
+        } finally {
+            InfinoNative.dropTable(other);
+        }
+    }
+
+    /** The key, count and aggregations of each bucket under {@code flag}. */
+    private static List<String> figures(Terms.Bucket flag) {
+        List<String> out = new ArrayList<>();
+        for (Terms.Bucket b : flag.getAggregations().<Terms>get("level").getBuckets()) {
+            out.add(b.getKeyAsString() + " " + b.getDocCount() + " " + shown((Aggregations) b.getAggregations()));
+        }
+        return out;
+    }
+
+    /** A terms level of {@code size} over each of {@code fields}, in the order of their keys, one under another. */
+    private static AggregationBuilder levels(List<String> fields, int size, List<Supplier<AggregationBuilder>> under) {
+        AggregationBuilder level = AggregationBuilders.terms("level").field(fields.get(0)).size(size).order(BucketOrder.key(true));
+        return with(level, fields.size() == 1 ? under : List.of(() -> levels(fields.subList(1, fields.size()), size, under)));
+    }
+
+    /** Checks ten or fewer buckets of each of the {@link #levels} over {@code fields} against searches of their own. */
+    private static void assertHoldWhatTheyHoldAlone(Aggregations found, List<String> fields, BoolQueryBuilder in, List<Supplier<AggregationBuilder>> under) {
+        List<? extends Terms.Bucket> buckets = found.<Terms>get("level").getBuckets();
+        assertFalse(buckets.isEmpty());
+        for (int i = 0; i < buckets.size(); i += Math.max(1, buckets.size() / 10)) {
+            Terms.Bucket bucket = buckets.get(i);
+            BoolQueryBuilder own = QueryBuilders.boolQuery().filter(in).filter(QueryBuilders.termQuery(fields.get(0), fields.get(0).equals("flag") ? bucket.getKeyAsString() : bucket.getKey()));
+            if (fields.size() > 1) {
+                assertHoldWhatTheyHoldAlone(bucket.getAggregations(), fields.subList(1, fields.size()), own, under);
+                continue;
+            }
+            SearchSourceBuilder alone = new SearchSourceBuilder().size(0).query(own);
+            under.forEach(a -> alone.aggregation(a.get()));
+            assertEquals(own.toString(), shown(aggregations(alone)), shown((Aggregations) bucket.getAggregations()));
+        }
     }
 
     /** Nothing is read for a term no row of a group holds, and full groups share the read of what else they hold. */
