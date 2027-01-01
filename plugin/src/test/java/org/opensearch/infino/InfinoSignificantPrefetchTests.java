@@ -17,7 +17,6 @@ import org.opensearch.script.Script;
 import org.opensearch.search.SearchModule;
 import org.opensearch.search.aggregations.AggregationBuilder;
 import org.opensearch.search.aggregations.AggregationBuilders;
-import org.opensearch.search.aggregations.BucketOrder;
 import org.opensearch.search.aggregations.InternalAggregation;
 import org.opensearch.search.aggregations.bucket.terms.SignificantStringTerms;
 import org.opensearch.search.aggregations.bucket.terms.SignificantTerms;
@@ -553,12 +552,11 @@ public class InfinoSignificantPrefetchTests extends OpenSearchTestCase {
         }
     }
 
-    /** A level of codes in the order of a metric, which a statement groups however few the rows. */
+    /** A level of codes with percentiles, which a statement groups however few the rows. */
     private static AggregationBuilder codesByStatement() {
         return AggregationBuilders.terms("code")
             .field("code")
-            .order(BucketOrder.aggregation("least", true))
-            .subAggregation(AggregationBuilders.min("least").field("code"));
+            .subAggregation(AggregationBuilders.percentiles("spread").field("code"));
     }
 
     /** The p, tag and code buckets of a terms p, tag, code nesting, by key. */

@@ -181,7 +181,7 @@ public class InfinoTermsMetricOrderTests extends OpenSearchTestCase {
     }
 
     /**
-     * A level of more groups than are picked from is sorted by the window statement as the picked ones are,
+     * A level of more groups than are picked from, over a table too large to read, is sorted by the window statement as the picked ones are,
      * a group with no values as 0 or -Infinity, and the same search does not read its groups again to pick from.
      * The table has more rows than are grouped here without a statement.
      */

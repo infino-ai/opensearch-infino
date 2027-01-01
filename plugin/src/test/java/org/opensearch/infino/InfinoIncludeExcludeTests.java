@@ -5,7 +5,6 @@
 package org.opensearch.infino;
 
 import org.apache.lucene.document.InetAddressPoint;
-import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.automaton.CharacterRunAutomaton;
 import org.apache.lucene.util.automaton.Operations;
 import org.apache.lucene.util.automaton.RegExp;
@@ -27,8 +26,10 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.function.Predicate;
 import java.util.function.UnaryOperator;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 public class InfinoIncludeExcludeTests extends OpenSearchTestCase {
 
@@ -183,7 +184,7 @@ public class InfinoIncludeExcludeTests extends OpenSearchTestCase {
         }
         // The key test serves it, with stock's own filter keeping what Lucene keeps.
         for (String subject : subjects) {
-            boolean kept = f.strings().accept(new BytesRef(subject));
+            boolean kept = f.keeps().test(subject);
             assertEquals("[" + pattern + "] on [" + subject + "]", lucene(pattern, subject), kept);
         }
     }
@@ -295,16 +296,16 @@ public class InfinoIncludeExcludeTests extends OpenSearchTestCase {
             assertTrue(refused.getMessage(), refused.getMessage().contains("reads differently"));
         } else {
             KeyFilter f = filter(Map.of("include", "~(ap.*)"), KeyType.KEYWORD);
-            assertTrue(f.strings().accept(new BytesRef("~apple")));
-            assertFalse(f.strings().accept(new BytesRef("banana")));
+            assertTrue(f.keeps().test("~apple"));
+            assertFalse(f.keeps().test("banana"));
         }
         String escapedRange = "[\\.-_]+";
         if (lucene(escapedRange, "A1")) {
             expectThrows(Unsupported.class, () -> filter(Map.of("include", escapedRange), KeyType.KEYWORD));
         } else {
             KeyFilter f = filter(Map.of("include", escapedRange), KeyType.KEYWORD);
-            assertTrue(f.strings().accept(new BytesRef("-._")));
-            assertFalse(f.strings().accept(new BytesRef("A1")));
+            assertTrue(f.keeps().test("-._"));
+            assertFalse(f.keeps().test("A1"));
         }
     }
 
@@ -411,9 +412,15 @@ public class InfinoIncludeExcludeTests extends OpenSearchTestCase {
         assertEquals("(k IN (true) AND NOT k IN (false))", test(Map.of("include", List.of("true"), "exclude", List.of("false")), KeyType.BOOLEAN).apply("k"));
         assertEquals("(FALSE)", test(Map.of("include", List.of()), KeyType.KEYWORD).apply("k"));
         assertEquals("(FALSE)", test(Map.of("include", List.of()), KeyType.IP).apply("k"));
-        assertFalse(filter(Map.of("include", List.of()), KeyType.KEYWORD).strings().accept(new BytesRef("a")));
-        assertTrue(filter(Map.of("include", List.of("a")), KeyType.KEYWORD).strings().accept(new BytesRef("a")));
-        assertFalse(filter(Map.of("exclude", List.of("a")), KeyType.KEYWORD).strings().accept(new BytesRef("a")));
+        assertFalse(filter(Map.of("include", List.of()), KeyType.KEYWORD).keeps().test("a"));
+        assertTrue(filter(Map.of("include", List.of("a")), KeyType.KEYWORD).keeps().test("a"));
+        assertFalse(filter(Map.of("exclude", List.of("a")), KeyType.KEYWORD).keeps().test("a"));
+        Predicate<Object> numbers = filter(Map.of("include", List.of("2.7", "9007199254740993")), KeyType.LONG).keeps();
+        assertEquals(List.of(true, true, true, false), Stream.of(2, 2L, 9007199254740993L, 3).map(numbers::test).toList());
+        assertEquals(List.of(true, false), Stream.of(true, false).map(filter(Map.of("include", List.of("true")), KeyType.BOOLEAN).keeps()::test).toList());
+        Predicate<Object> addresses = filter(Map.of("exclude", List.of("::ffff:10.0.0.4", "0::1")), KeyType.IP).keeps();
+        assertEquals(List.of(false, false, true), Stream.of("10.0.0.4", "::1", "10.0.0.5").map(addresses::test).toList());
+        assertNull(filter(Map.of("include", List.of("1.5")), KeyType.DOUBLE).keeps());
         assertEquals("(NOT k IN ('0.0.0.0'))", test(Map.of("exclude", List.of("::ffff:0.0.0.0")), KeyType.IP).apply("k"));
         String both = test(Map.of("include", "a.*", "exclude", "ab"), KeyType.KEYWORD).apply("k");
         assertEquals("(regexp_like(k, '^(?:a(?:(?s:.))*)$') AND NOT regexp_like(k, '^(?:ab)$'))", both);

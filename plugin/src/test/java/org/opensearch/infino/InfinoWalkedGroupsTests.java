@@ -762,6 +762,44 @@ public class InfinoWalkedGroupsTests extends OpenSearchTestCase {
         });
     }
 
+    /** Levels that keep or leave out some terms are grouped from the rows as by the statement, those they drop counted by neither. */
+    public void testLevelsWithListsOfTermsAreGroupedFromTheRowsAsByTheStatement() {
+        withTable(() -> {
+            index(0, 400);
+            for (int size : new int[] { 1, 10 }) {
+                AggregationBuilder ips = AggregationBuilders.terms("b").field("ip").size(size)
+                    .includeExclude(new IncludeExclude(null, new String[] { "10.0.0.1", "::ffff:10.0.0.3" }))
+                    .subAggregation(AggregationBuilders.sum("s").field("n"));
+                AggregationBuilder tags = AggregationBuilders.terms("b").field("tag").size(size).includeExclude(new IncludeExclude("t[01]", null));
+                for (AggregationBuilder level : List.of(
+                    AggregationBuilders.terms("a").field("tag").size(size).includeExclude(new IncludeExclude(new String[] { "t0", "t2", "absent" }, null)).subAggregation(ips),
+                    AggregationBuilders.terms("a").field("tag").size(size).missing("none").includeExclude(new IncludeExclude(new String[] { "none", "t1" }, null)).subAggregation(ips),
+                    AggregationBuilders.terms("a").field("flag").includeExclude(new IncludeExclude(new String[] { "true" }, null))
+                        .subAggregation(AggregationBuilders.histogram("b").field("n").interval(7)),
+                    AggregationBuilders.terms("a").field("n").size(size).includeExclude(new IncludeExclude(new long[] { 4, 5, 39, 99 }, new long[] { 5 })).subAggregation(tags),
+                    AggregationBuilders.histogram("a").field("n").interval(10).subAggregation(tags)
+                )) {
+                    isTheStatementsAnswer(level);
+                    isTheStatementsAnswer(level, KEPT);
+                }
+                isTheStatementsAnswer(
+                    AggregationBuilders.terms("a").field("tag").size(size).minDocCount(0).includeExclude(new IncludeExclude("t[01]", null)),
+                    QueryBuilders.rangeQuery("n").lt(2)
+                );
+            }
+        });
+    }
+
+    /** Over a table too large to read, a level that lists its terms is grouped by a statement that names them, not from every value of its column. */
+    public void testAListOfTermsOverALargeTableIsReadByTheStatement() {
+        withTable(() -> {
+            index(0, InfinoAggregationProcessor.MAX_WALKED_ROWS + 1);
+            AggregationBuilder level = AggregationBuilders.terms("a").field("n").includeExclude(new IncludeExclude(new long[] { 3, 5 }, null));
+            List<String> sql = statementsOf(() -> assertEquals(2, evaluate(level, QueryBuilders.matchAllQuery()).<Terms>get("a").getBuckets().size()));
+            assertTrue(sql.toString(), sql.stream().anyMatch(q -> q.contains("IN (3, 5)")));
+        });
+    }
+
     /** Levels under a histogram, and histograms between others, are grouped from the rows as by the statement. */
     public void testLevelsUnderAHistogramAreGroupedFromTheRowsAsByTheStatement() {
         withTable(() -> {
@@ -1023,6 +1061,39 @@ public class InfinoWalkedGroupsTests extends OpenSearchTestCase {
                 );
             }
         });
+    }
+
+    /** Levels ordered by a metric of theirs are ranked from the rows as by the statement, in either direction and where a group has no value. */
+    public void testLevelsOrderedByAMetricAreRankedFromTheRowsAsByTheStatement() {
+        withTable(() -> {
+            index(
+                200,
+                i -> (tag(i) == null ? "" : "\"tag\":\"" + tag(i) + "\",") + (i % 5 == 0 ? "" : "\"n\":" + randomIntBetween(-9, 9) + ",")
+                    + "\"ip\":\"10.0.0." + i % 15 + "\",\"flag\":" + randomBoolean()
+            );
+            for (boolean ascending : new boolean[] { true, false }) {
+                for (String by : List.of("s", "v", "t.min", "t.max", "t.count", "d", "values")) {
+                    List<BucketOrder> order = List.of(BucketOrder.aggregation(by, ascending), BucketOrder.count(false));
+                    for (int size : new int[] { 1, 4, 20 }) {
+                        isTheStatementsAnswer(
+                            withMetrics(AggregationBuilders.terms("a").field("ip").size(size).order(order)).subAggregation(
+                                withMetrics(AggregationBuilders.terms("b").field("tag").size(size).order(order)).subAggregation(
+                                    withMetrics(AggregationBuilders.terms("c").field("flag").size(size).order(order))
+                                )
+                            )
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    private static TermsAggregationBuilder withMetrics(TermsAggregationBuilder level) {
+        return level.subAggregation(AggregationBuilders.sum("s").field("n"))
+            .subAggregation(AggregationBuilders.avg("v").field("n"))
+            .subAggregation(AggregationBuilders.stats("t").field("n"))
+            .subAggregation(AggregationBuilders.cardinality("d").field("n"))
+            .subAggregation(AggregationBuilders.count("values").field("n"));
     }
 
     /** Levels under a terms level or a histogram take one statement, whatever rows lack a key and however few buckets each keeps, and answer as from the rows. */
