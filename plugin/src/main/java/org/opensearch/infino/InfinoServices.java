@@ -201,6 +201,11 @@ public final class InfinoServices extends AbstractLifecycleComponent {
         return transportService;
     }
 
+    /** For tests: {@code writer} as the node's, or none. */
+    static void bindWriter(InfinoWriter writer) {
+        InfinoServices.writer = writer;
+    }
+
     /** For tests that send a filter's forwarded request: the transport it uses (null for none). */
     static void bindTransport(TransportService transport) {
         InfinoServices.transportService = transport;

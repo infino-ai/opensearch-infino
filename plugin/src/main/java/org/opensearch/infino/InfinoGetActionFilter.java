@@ -139,7 +139,7 @@ public class InfinoGetActionFilter implements ActionFilter {
         boolean shardMode = InfinoPlugin.inShardMode(index.getSettings());
         @SuppressWarnings("unchecked")
         ActionListener<GetResponse> answer = (ActionListener<GetResponse>) listener;
-        if (shardMode || proxyReadsAtWriter()) {
+        if (shardMode || proxyReadsAtWriter(index)) {
             Route route = route(state, shardMode ? shardOf(index, get.id(), get.routing()) : new ShardId(index.getIndex(), 0));
             if (route.node() != null) {
                 forward(route.node(), GetAction.INSTANCE, get, answer);
@@ -252,11 +252,13 @@ public class InfinoGetActionFilter implements ActionFilter {
      * Whether a proxy-mode get or multi-get is answered on the node that
      * writes the table: on the hosted service, where only that node knows
      * when it last committed each document, and so how long a read of one
-     * must wait for the commit to become visible ({@link InfinoReadWindow}).
-     * Elsewhere every node reads the table's latest commit.
+     * must wait for the commit to become visible ({@link InfinoReadWindow}),
+     * and only that node holds what it keeps of {@code index}'s writes while
+     * the account is full ({@link InfinoKeptWrites}). Elsewhere every node
+     * reads the table's latest commit.
      */
-    static boolean proxyReadsAtWriter() {
-        return InfinoReadWindow.active();
+    static boolean proxyReadsAtWriter(IndexMetadata index) {
+        return InfinoReadWindow.active() || InfinoNative.hosted() && InfinoKeptWrites.keepsFor(index.getIndex().getName());
     }
 
     /** The shard of a shard-mode {@code index} that holds {@code id}, written with {@code routing} (null for none). */
@@ -532,7 +534,22 @@ public class InfinoGetActionFilter implements ActionFilter {
         if (access.restrictsDocuments()) {
             return restrictedDocs(table, ids, access, !everyCommit);
         }
-        return InfinoEngine.committedDocs(table, ids, everyCommit);
+        // Taken before the table is read, as a kept document may reach the table meanwhile.
+        Map<String, InfinoNative.Doc> kept = keptDocs(index, table, ids);
+        Map<String, InfinoNative.Doc> docs = InfinoEngine.committedDocs(table, ids, everyCommit);
+        docs.putAll(kept);
+        return docs;
+    }
+
+    /** The documents of {@code ids} this node keeps in memory for a full account ({@link InfinoKeptWrites}), by id. */
+    private static Map<String, InfinoNative.Doc> keptDocs(IndexMetadata index, String table, Collection<String> ids) {
+        ClusterService clusters = InfinoServices.clusterService();
+        InfinoWriter writer = InfinoServices.writer();
+        if (clusters == null || writer == null || !InfinoKeptWrites.keepsFor(index.getIndex().getName())) {
+            return Map.of();
+        }
+        InfinoWriter.Writer writes = InfinoWriter.writer(clusters.state(), index.getIndex());
+        return writes.here() ? writer.keptDocs(table, index.getIndex(), writes.allocation(), ids) : Map.of();
     }
 
     /**
