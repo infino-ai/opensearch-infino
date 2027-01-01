@@ -25,9 +25,11 @@ import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.search.SearchHit;
 import org.opensearch.search.SearchModule;
 import org.opensearch.search.aggregations.AggregationBuilders;
+import org.opensearch.search.aggregations.Aggregations;
 import org.opensearch.search.aggregations.bucket.terms.Terms;
 import org.opensearch.search.aggregations.metrics.Cardinality;
 import org.opensearch.search.aggregations.metrics.Max;
+import org.opensearch.search.aggregations.metrics.Percentiles;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.search.sort.SortBuilders;
 import org.opensearch.search.sort.SortOrder;
@@ -330,6 +332,49 @@ public class InfinoRowLimitTests extends OpenSearchTestCase {
         assertTrue(e.getMessage(), e.getMessage().contains("the key may not write"));
         service.refusal = null;
         assertEquals(DOCS, total(search(new SearchSourceBuilder(), md)));
+    }
+
+    /** Aggregations over indices or shards none of which has a table answer as over empty indices, those that read all tables as one among them. */
+    public void testAggregationsOverOnlyTablesThatDoNotExist() {
+        service.full = true;
+        IndexMetadata a = index("fresh-a", 1, BEFORE + ADDED);
+        IndexMetadata b = index("fresh-b", 1, BEFORE + ADDED);
+        IndexMetadata sharded = index("sharded", 1, BEFORE + ADDED, InfinoPlugin.MODE_SHARD, 2);
+        SearchSourceBuilder source = new SearchSourceBuilder().query(QueryBuilders.matchAllQuery())
+            .aggregation(AggregationBuilders.terms("levels").field("level").subAggregation(AggregationBuilders.cardinality("ns").field("n")))
+            .aggregation(AggregationBuilders.cardinality("regions").field("region"))
+            .aggregation(AggregationBuilders.percentiles("p").field("n"))
+            .aggregation(AggregationBuilders.max("top").field("n"));
+        for (IndexMetadata[] over : List.of(new IndexMetadata[] { a }, new IndexMetadata[] { a, b })) {
+            SearchResponse response = search(source, over);
+            assertEquals(0, response.getFailedShards());
+            assertEquals(0, total(response));
+            assertEmpty(response.getAggregations());
+        }
+        for (List<String> read : List.of(List.of(tables.forRead(a)), List.of(tables.forRead(a), tables.forRead(b)), tables.allForRead(sharded))) {
+            List<InfinoSearch.Plan> plans = read.stream().map(table -> InfinoSearch.plan(table, source, System.currentTimeMillis())).toList();
+            for (Long total : Arrays.asList(null, 0L)) {
+                InfinoAggregationProcessor.Counted counted = new InfinoAggregationProcessor(a.getIndex()).evaluateOver(
+                    source.aggregations().getAggregatorFactories(),
+                    plans.get(0),
+                    plans,
+                    read,
+                    total,
+                    null,
+                    null,
+                    new InfinoRowMemory()
+                );
+                assertEquals(0, counted.total());
+                assertEmpty(counted.aggregations());
+            }
+        }
+    }
+
+    private static void assertEmpty(Aggregations aggregations) {
+        assertEquals(0, aggregations.<Terms>get("levels").getBuckets().size());
+        assertEquals(0, aggregations.<Cardinality>get("regions").getValue());
+        assertEquals(Double.NaN, aggregations.<Percentiles>get("p").percentile(50), 0);
+        assertEquals(Double.NEGATIVE_INFINITY, aggregations.<Max>get("top").getValue(), 0);
     }
 
     /** A sort on a field the table lacks, of a type stock makes no unmapped field of, sorts every hit as missing. */
