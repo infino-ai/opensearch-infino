@@ -370,7 +370,7 @@ public class InfinoRowLimitTests extends OpenSearchTestCase {
             InfinoNative.InfinoException.class,
             () -> InfinoNative.sqlRead("SELECT level FROM fresh", fresh, List.of(none, table))
         );
-        assertEquals(RestStatus.FORBIDDEN, e.status());
+        assertEquals(RestStatus.TOO_MANY_REQUESTS, e.status());
         assertTrue(e.getMessage(), e.getMessage().contains("row limit"));
     }
 

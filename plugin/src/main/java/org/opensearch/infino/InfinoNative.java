@@ -1355,7 +1355,7 @@ public final class InfinoNative {
                 "[infino] a statement over several indices is not served while the account's row limit keeps the tables "
                     + missing
                     + " from being created; delete rows to free space, or read the indices apart",
-                RestStatus.FORBIDDEN
+                RestStatus.TOO_MANY_REQUESTS
             );
         }
         return connForAll(tables);
